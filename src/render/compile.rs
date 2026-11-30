@@ -361,6 +361,10 @@ impl Compiler<'_> {
         // Measured with every layer thawed: an entity frozen in the viewport
         // that triggers the measure may show in the next one.
         let saved_frozen = std::mem::take(&mut self.viewport_frozen);
+        // Linetypes off: a pattern does not move a curve's extents, and the
+        // viewport's pattern scale, applied here to model units, would cut
+        // every dashed curve into thousands of strokes for nothing.
+        let saved_linetypes = std::mem::replace(&mut self.visual.linetypes, false);
         self.stack.insert("*model_space".to_string());
         for handle in handles {
             let Some(entity) = self.doc.get_entity(handle) else {
@@ -380,6 +384,7 @@ impl Compiler<'_> {
         }
         self.stack.remove("*model_space");
         self.viewport_frozen = saved_frozen;
+        self.visual.linetypes = saved_linetypes;
         self.fonts.retain(|name, _| known_fonts.contains(name));
         self.scene = saved_scene;
         self.budget = saved_budget;
