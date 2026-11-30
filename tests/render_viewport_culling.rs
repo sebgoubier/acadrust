@@ -152,3 +152,85 @@ fn many_detail_viewports_do_not_redraw_the_whole_model_each() {
 fn many_detail_viewports_skip_inside_one_big_insert_too() {
     assert_one_line_per_viewport_quickly(&detail_sheet(true));
 }
+
+/// The block of `detail_sheet(true)` on a layer frozen in every viewport, so
+/// the viewports draw nothing and record one "frozen in this viewport" entry
+/// per entity they visit: the visits show whether culling ran.
+fn frozen_reference_sheet() -> CadDocument {
+    let mut doc = detail_sheet(true);
+    let mut layer = acadrust::tables::Layer::new("HIDDEN");
+    let frozen = doc.allocate_handle();
+    layer.set_handle(frozen);
+    doc.layers.add(layer).unwrap();
+    let block: Vec<Handle> = doc
+        .block_records
+        .get("REFERENCE")
+        .unwrap()
+        .entity_handles
+        .clone();
+    for handle in block {
+        if let Some(entity) = doc.get_entity_mut(handle) {
+            entity.common_mut().layer = "HIDDEN".to_string();
+        }
+    }
+    // Ten detail viewports are enough here, and keep the unculled case light.
+    let mut kept = 0;
+    let mut paper = doc
+        .block_records
+        .get("*Paper_Space")
+        .unwrap()
+        .entity_handles
+        .clone();
+    paper.retain(|handle| match doc.get_entity(*handle) {
+        Some(EntityType::Viewport(viewport)) if viewport.id != 1 => {
+            kept += 1;
+            kept <= 10
+        }
+        _ => true,
+    });
+    for handle in &paper {
+        if let Some(EntityType::Viewport(viewport)) = doc.get_entity_mut(*handle) {
+            viewport.frozen_layers.push(frozen);
+        }
+    }
+    doc.block_records
+        .get_mut("*Paper_Space")
+        .unwrap()
+        .entity_handles = paper;
+    doc
+}
+
+fn frozen_visits(doc: &CadDocument, max_vertices: Option<usize>) -> (usize, usize) {
+    let options = CompileOptions {
+        max_vertices,
+        ..layout()
+    };
+    let scene = compile(doc, &options);
+    let visits = scene
+        .skipped
+        .iter()
+        .filter(|s| s.reason.contains("frozen in this viewport"))
+        .count();
+    let over = scene
+        .skipped
+        .iter()
+        .filter(|s| s.reason == acadrust::render::VERTEX_BUDGET_EXCEEDED)
+        .count();
+    (visits, over)
+}
+
+#[test]
+fn measuring_for_culling_stays_under_the_vertex_budget() {
+    let doc = frozen_reference_sheet();
+    // Room to measure the 20 000-line block (40 000 vertices): the first
+    // viewport visits every line, the 9 culled ones about one each.
+    let (culled, over) = frozen_visits(&doc, Some(100_000));
+    assert_eq!(over, 0);
+    assert!(culled < 20_000 + 100, "{culled}");
+    // A budget the block does not fit in: measuring stops at the budget and
+    // gives culling up, so every viewport visits every line. The viewports
+    // themselves draw nothing, so the budget is never reported as spent.
+    let (unculled, over) = frozen_visits(&doc, Some(10_000));
+    assert_eq!(over, 0);
+    assert_eq!(unculled, 10 * 20_000);
+}

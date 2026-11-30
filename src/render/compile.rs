@@ -141,8 +141,10 @@ struct Compiler<'a> {
 /// Running vertex count against [`CompileOptions::max_vertices`](super::CompileOptions::max_vertices).
 ///
 /// Counts are taken incrementally from where the previous check stopped, so
-/// checking before every entity stays linear. Clipping may drop or replace
-/// recent primitives; the count then only over-estimates.
+/// checking before every entity stays linear. A viewport's picture is counted
+/// as it is drawn, then recounted once clipped to its window (see
+/// `draw_viewport`), so a sheet is charged for what it keeps.
+#[derive(Clone)]
 struct VertexBudget {
     max: usize,
     counted: usize,
@@ -357,6 +359,7 @@ impl Compiler<'_> {
         };
         let saved_scene = std::mem::replace(&mut self.scene, scratch);
         let saved_budget = self.budget.take();
+        let measure_max = saved_budget.as_ref().map(|budget| budget.max);
         let known_fonts: HashSet<String> = self.fonts.keys().cloned().collect();
         // Measured with every layer thawed: an entity frozen in the viewport
         // that triggers the measure may show in the next one.
@@ -370,7 +373,16 @@ impl Compiler<'_> {
             let Some(entity) = self.doc.get_entity(handle) else {
                 continue;
             };
+            // Each entity is measured under its own budget, the compile's:
+            // the scratch scene then never holds more than that. An entity too
+            // big to measure gives culling up for the sheet (no extents at
+            // all), and the viewports draw under the normal budget.
+            self.budget = measure_max.map(VertexBudget::new);
             self.draw(entity, &Frame::model(), &Transform::identity(), &[]);
+            if self.budget.as_ref().is_some_and(|budget| budget.exceeded) {
+                bounds.clear();
+                break;
+            }
             if let Some(extent) = scene_extent(&self.scene) {
                 bounds.insert((handle, handle), extent);
             }
@@ -389,6 +401,27 @@ impl Compiler<'_> {
         self.scene = saved_scene;
         self.budget = saved_budget;
         self.model_bounds = Some(bounds);
+    }
+
+    /// `true` once the vertex budget is spent. The first time, records one
+    /// [`VERTEX_BUDGET_EXCEEDED`](super::VERTEX_BUDGET_EXCEEDED) entry for
+    /// `entity`.
+    fn budget_spent(&mut self, entity: &EntityType, source: &EntityRef) -> bool {
+        let Some(budget) = self.budget.as_mut() else {
+            return false;
+        };
+        let reported = budget.exceeded;
+        if !budget.spent(&self.scene) {
+            return false;
+        }
+        if !reported {
+            self.scene.skipped.push(SkippedEntity {
+                kind: kind_of(entity).to_string(),
+                reason: super::VERTEX_BUDGET_EXCEEDED.to_string(),
+                source: source.clone(),
+            });
+        }
+        true
     }
 
     fn draw(
@@ -418,18 +451,8 @@ impl Compiler<'_> {
             handle: entity.common().handle,
             insert_path: path.to_vec(),
         };
-        if let Some(budget) = self.budget.as_mut() {
-            let reported = budget.exceeded;
-            if budget.spent(&self.scene) {
-                if !reported {
-                    self.scene.skipped.push(SkippedEntity {
-                        kind: kind_of(entity).to_string(),
-                        reason: super::VERTEX_BUDGET_EXCEEDED.to_string(),
-                        source,
-                    });
-                }
-                return;
-            }
+        if self.budget_spent(entity, &source) {
+            return;
         }
         let layer = effective_layer_of(entity.common(), frame);
         if !self.include_hidden_layers && layer_is_hidden(self.doc, &layer) {
@@ -673,40 +696,33 @@ impl Compiler<'_> {
                     if self.doc.header.fill_mode {
                         self.emit_fill_colors(&triangles, colors, entity, frame, source, false);
                     } else {
-                        for path in &hatch.paths {
-                            let mut curves: Vec<Curve> = boundary_curves(hatch, path)
-                                .into_iter()
-                                .map(|curve| transform_curve(transform, curve))
-                                .collect();
-                            let mut points = world(
-                                transform,
-                                super::curves::path_ring(hatch, path)
-                                    .into_iter()
-                                    .map(|point| super::curves::to_world(hatch, point))
-                                    .collect(),
-                            );
-                            if points.len() >= 2 {
-                                points.push(points[0]);
-                            }
-                            let curved = curves
-                                .iter()
-                                .any(|curve| !matches!(curve, Curve::Line { .. }));
-                            if curved {
-                                close_curve_gap(&mut curves);
-                                self.emit_analytic(&curves, &points, entity, frame, source.clone());
-                            } else if points.len() >= 2 {
-                                self.emit_dedicated(&points, entity, frame, source.clone());
-                            }
-                        }
+                        self.emit_hatch_boundary(hatch, entity, frame, transform, &source);
                     }
                     return;
                 }
-                let lines = entity.explode();
+                let Some(lines) = crate::entities::modification::explode::explode_hatch_bounded(
+                    hatch,
+                    crate::entities::modification::explode::MAX_HATCH_PATTERN_LINES,
+                ) else {
+                    // Too dense to generate (see `MAX_HATCH_PATTERN_LINES`):
+                    // draw the boundary and say the pattern is approximated.
+                    self.emit_hatch_boundary(hatch, entity, frame, transform, &source);
+                    self.scene.fallbacks.push(FallbackEntry {
+                        kind: kind_of(entity).to_string(),
+                        source,
+                    });
+                    return;
+                };
                 if lines.is_empty() {
                     self.fallback(entity, frame, source);
                     return;
                 }
-                for line in lines {
+                for (index, line) in lines.into_iter().enumerate() {
+                    // A hatch can hold up to a million lines: keep the budget
+                    // checked while they are emitted, not only before.
+                    if index % 1024 == 1023 && self.budget_spent(entity, &source) {
+                        return;
+                    }
                     if let EntityType::Line(segment) = line {
                         let points = world(transform, vec![segment.start, segment.end]);
                         self.emit_dedicated(&points, entity, frame, source.clone());
@@ -1044,6 +1060,7 @@ impl Compiler<'_> {
         let fill_from = self.scene.fills.len();
         let glyph_from = self.scene.glyphs.len();
         let picture_from = self.scene.pictures.len();
+        let budget_before = self.budget.clone();
         let mut low = Vector2::new(f64::INFINITY, f64::INFINITY);
         let mut high = Vector2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
         for point in &clip {
@@ -1085,6 +1102,14 @@ impl Compiler<'_> {
             picture_from,
             &clip,
         );
+        // The walk was counted unclipped, which bounds it; the sheet keeps
+        // only the clipped picture, so charge that instead.
+        if let (Some(budget), Some(before)) = (self.budget.as_mut(), budget_before) {
+            if !budget.exceeded {
+                *budget = before;
+                budget.spent(&self.scene);
+            }
+        }
         if let Some(rect) = border {
             let mut points: Vec<Vector3> = rect
                 .into_iter()
@@ -3780,6 +3805,42 @@ impl Compiler<'_> {
             }
         }
         None
+    }
+
+    /// The boundary paths of `hatch`, as strokes.
+    fn emit_hatch_boundary(
+        &mut self,
+        hatch: &crate::entities::Hatch,
+        entity: &EntityType,
+        frame: &Frame,
+        transform: &Transform,
+        source: &EntityRef,
+    ) {
+        for path in &hatch.paths {
+            let mut curves: Vec<Curve> = boundary_curves(hatch, path)
+                .into_iter()
+                .map(|curve| transform_curve(transform, curve))
+                .collect();
+            let mut points = world(
+                transform,
+                super::curves::path_ring(hatch, path)
+                    .into_iter()
+                    .map(|point| super::curves::to_world(hatch, point))
+                    .collect(),
+            );
+            if points.len() >= 2 {
+                points.push(points[0]);
+            }
+            let curved = curves
+                .iter()
+                .any(|curve| !matches!(curve, Curve::Line { .. }));
+            if curved {
+                close_curve_gap(&mut curves);
+                self.emit_analytic(&curves, &points, entity, frame, source.clone());
+            } else if points.len() >= 2 {
+                self.emit_dedicated(&points, entity, frame, source.clone());
+            }
+        }
     }
 
     fn fallback(&mut self, entity: &EntityType, frame: &Frame, source: EntityRef) {
