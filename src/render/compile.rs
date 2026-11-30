@@ -358,6 +358,9 @@ impl Compiler<'_> {
         let saved_scene = std::mem::replace(&mut self.scene, scratch);
         let saved_budget = self.budget.take();
         let known_fonts: HashSet<String> = self.fonts.keys().cloned().collect();
+        // Measured with every layer thawed: an entity frozen in the viewport
+        // that triggers the measure may show in the next one.
+        let saved_frozen = std::mem::take(&mut self.viewport_frozen);
         self.stack.insert("*model_space".to_string());
         for handle in handles {
             let Some(entity) = self.doc.get_entity(handle) else {
@@ -376,6 +379,7 @@ impl Compiler<'_> {
             self.scene.skipped.clear();
         }
         self.stack.remove("*model_space");
+        self.viewport_frozen = saved_frozen;
         self.fonts.retain(|name, _| known_fonts.contains(name));
         self.scene = saved_scene;
         self.budget = saved_budget;
