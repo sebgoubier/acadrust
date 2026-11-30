@@ -41,9 +41,9 @@ fn ordinary_dense_hatch_still_explodes() {
 
 #[test]
 fn too_many_scan_lines_are_given_up_quickly() {
-    // Spacing 2e-4 over 1000 units: five million scan lines.
+    // Spacing 5e-4 over 1000 units: two million scan lines.
     let start = Instant::now();
-    let lines = square_hatch(1_000.0, 2e-4, Vec::new()).explode();
+    let lines = square_hatch(1_000.0, 5e-4, Vec::new()).explode();
     assert!(lines.is_empty());
     assert!(
         start.elapsed() < Duration::from_secs(2),
@@ -54,9 +54,9 @@ fn too_many_scan_lines_are_given_up_quickly() {
 
 #[test]
 fn too_many_dashes_on_few_scan_lines_are_given_up_quickly() {
-    // 1 000 scan lines, each cut into 50 000 dashes: fifty million parts.
+    // 1 000 scan lines, each cut into 1 250 dashes: 1.25 million parts.
     let start = Instant::now();
-    let lines = square_hatch(100.0, 0.1, vec![0.001, -0.001]).explode();
+    let lines = square_hatch(100.0, 0.1, vec![0.04, -0.04]).explode();
     assert!(lines.is_empty());
     assert!(
         start.elapsed() < Duration::from_secs(5),

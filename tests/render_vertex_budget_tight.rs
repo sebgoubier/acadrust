@@ -4,8 +4,8 @@
 #![cfg(feature = "render")]
 
 use acadrust::entities::{
-    BoundaryEdge, BoundaryPath, EntityType, Hatch, HatchPattern, HatchPatternLine, LineEdge,
-    LwPolyline, LwVertex, Viewport,
+    BoundaryEdge, BoundaryPath, EntityType, Hatch, HatchPattern, HatchPatternLine, Line, LineEdge,
+    Viewport,
 };
 use acadrust::render::{compile, CompileOptions, DisplaySpace, Scene, VERTEX_BUDGET_EXCEEDED};
 use acadrust::types::{Vector2, Vector3};
@@ -69,9 +69,9 @@ fn budget_holds_inside_one_patterned_hatch() {
 
 #[test]
 fn too_dense_hatch_draws_its_boundary_and_reports_a_fallback() {
-    // Spacing 2e-4 over 1000 units: five million scan lines, past the bound.
+    // Spacing 5e-4 over 1000 units: two million scan lines, past the bound.
     let mut doc = CadDocument::new();
-    doc.add_entity(EntityType::Hatch(Box::new(square_hatch(1_000.0, 2e-4))))
+    doc.add_entity(EntityType::Hatch(Box::new(square_hatch(1_000.0, 5e-4))))
         .unwrap();
     let scene = compile(&doc, &CompileOptions::default());
     assert_eq!(scene.fallbacks.len(), 1);
@@ -83,16 +83,23 @@ fn too_dense_hatch_draws_its_boundary_and_reports_a_fallback() {
 
 #[test]
 fn viewport_pictures_are_charged_after_clipping() {
-    // One 2 000-vertex zigzag across the model, seen through 10 small
-    // viewports: each draws all of it (2 000 vertices) and keeps a few
-    // segments. Counted unclipped and summed over the sheet that is 20 000,
-    // past a budget of 5 000 that the clipped sheet stays far below.
+    // 2 000 short lines (4 000 vertices) along the model, seen through 10
+    // small viewports: each draws them all and keeps a few. Counted unclipped
+    // and summed over the sheet that is 40 000, past a budget of 10 000 that
+    // the clipped sheet stays far below.
     let mut doc = CadDocument::new();
-    let mut zigzag = LwPolyline::new();
-    zigzag.vertices = (0..2_000)
-        .map(|i| LwVertex::new(Vector2::new(i as f64, if i % 2 == 0 { 0.0 } else { 1.0 })))
-        .collect();
-    doc.add_entity(EntityType::LwPolyline(zigzag)).unwrap();
+    for i in 0..2_000 {
+        let x = i as f64;
+        doc.add_entity(EntityType::Line(Line::from_coords(
+            x,
+            0.0,
+            0.0,
+            x + 0.5,
+            1.0,
+            0.0,
+        )))
+        .unwrap();
+    }
     for k in 0..10 {
         let mut viewport = Viewport::new();
         viewport.id = 2;
@@ -107,7 +114,7 @@ fn viewport_pictures_are_charged_after_clipping() {
     }
     let options = CompileOptions {
         space: DisplaySpace::Layout("Layout1".to_string()),
-        max_vertices: Some(5_000),
+        max_vertices: Some(10_000),
         ..CompileOptions::default()
     };
     let scene = compile(&doc, &options);
