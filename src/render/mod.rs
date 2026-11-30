@@ -49,7 +49,7 @@ pub(crate) fn earcut(flat: &[f64], holes: &[usize]) -> Vec<usize> {
     out.into_iter().map(|i| i as usize).collect()
 }
 
-pub use compile::FALLBACK_KINDS;
+pub use compile::{glyph_run_strokes, FALLBACK_KINDS};
 #[cfg(feature = "export")]
 pub(crate) use compile::kind_of as entity_kind;
 #[cfg(feature = "gpu")]
@@ -57,7 +57,7 @@ pub use gpu::{
     render_rgba, render_rgba_with, RenderError, Renderer, RendererConfig, RgbaImage, HIGHLIGHT_RGB,
 };
 pub use scene::{
-    Curve, DrawPath, EntityRef, FallbackEntry, Fill, Picture, Scene, SkippedEntity, Stroke, Style,
+    Curve, DrawPath, EntityRef, FallbackEntry, Fill, GlyphRun, Picture, Scene, SkippedEntity, Stroke, Style,
 };
 pub use stroke_font::{acadrust_shp, acadrust_shx};
 pub use visual_style::{
