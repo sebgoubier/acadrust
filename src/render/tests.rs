@@ -5291,7 +5291,7 @@ fn strokes_of(scene: &super::Scene, handle: Handle) -> Vec<(Vec<Vector3>, bool, 
         .strokes
         .iter()
         .filter(|stroke| stroke.source.handle == handle)
-        .map(|stroke| (stroke.points.clone(), stroke.dot, stroke.pattern))
+        .map(|stroke| (stroke.points.clone(), stroke.dot, stroke.pattern.as_deref().copied()))
         .collect()
 }
 
