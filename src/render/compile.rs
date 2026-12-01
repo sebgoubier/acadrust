@@ -19,7 +19,9 @@ use super::CompileOptions;
 
 pub(crate) fn compile(doc: &CadDocument, options: &CompileOptions) -> Scene {
     let mut visual = visual_style::resolve(doc, &options.visual_style);
-    visual.linetypes |= options.force_linetypes;
+    if let Some(linetypes) = options.linetypes {
+        visual.linetypes = linetypes;
+    }
     let block = match &options.space {
         super::DisplaySpace::Model => Some("*Model_Space".to_string()),
         super::DisplaySpace::Layout(name) => super::sheet::layout_block_name(doc, name),
@@ -59,7 +61,7 @@ pub(crate) fn compile(doc: &CadDocument, options: &CompileOptions) -> Scene {
         solid_style: options.solid_style,
         chord_tolerance: options.chord_tolerance,
         include_hidden_layers: options.include_hidden_layers,
-        force_linetypes: options.force_linetypes,
+        linetypes: options.linetypes,
         active_transform: Transform::identity(),
         budget: options.max_vertices.map(VertexBudget::new),
         model_bounds: Vec::new(),
@@ -88,6 +90,7 @@ fn blank_scene(
         skipped: Vec::new(),
         fonts: Vec::new(),
         missing_fonts: Vec::new(),
+        dash_vertices: 0,
         visual_style: visual,
         model_lineweight_px_per_mm: options.model_lineweight_px_per_mm,
         sheet_units_per_mm: if sheet {
@@ -147,8 +150,8 @@ struct Compiler<'a> {
     /// Model viewports drawn so far. The first one walks model space whole:
     /// measuring costs one walk, which only pays off from the second viewport.
     model_viewports: usize,
-    /// [`CompileOptions::force_linetypes`](super::CompileOptions::force_linetypes).
-    force_linetypes: bool,
+    /// [`CompileOptions::linetypes`](super::CompileOptions::linetypes).
+    linetypes: Option<bool>,
     /// Resolved styles shared by the primitives that use them.
     styles: StyleCache,
 }
@@ -463,6 +466,7 @@ impl Compiler<'_> {
             skipped: Vec::new(),
             fonts: Vec::new(),
             missing_fonts: Vec::new(),
+            dash_vertices: 0,
             visual_style: self.scene.visual_style.clone(),
             model_lineweight_px_per_mm: self.scene.model_lineweight_px_per_mm,
             sheet_units_per_mm: self.scene.sheet_units_per_mm,
@@ -1276,7 +1280,9 @@ impl Compiler<'_> {
                 &visual_style::VisualStyleRequest::RenderMode(viewport.render_mode),
             )
         };
-        self.visual.linetypes |= self.force_linetypes;
+        if let Some(linetypes) = self.linetypes {
+            self.visual.linetypes = linetypes;
+        }
         self.scene.visual_style = self.visual.clone();
         self.pattern_scale = if self.doc.header.paper_space_linetype_scaling {
             1.0
@@ -2216,7 +2222,7 @@ impl Compiler<'_> {
         let marks = self.drawable_marks(marks);
         let marks = self.measured_marks(marks, || points.to_vec(), entity, frame, &source);
         let lengths: Vec<f64> = marks.iter().map(|mark| mark.length).collect();
-        emit_chain(
+        self.scene.dash_vertices += emit_chain(
             &mut self.scene.strokes,
             points,
             &lengths,
@@ -2234,7 +2240,7 @@ impl Compiler<'_> {
         style: std::sync::Arc<super::scene::Style>,
         source: EntityRef,
     ) {
-        emit_chain(
+        self.scene.dash_vertices += emit_chain(
             &mut self.scene.strokes,
             points,
             lengths,
@@ -2398,7 +2404,7 @@ impl Compiler<'_> {
             &source,
         );
         let lengths: Vec<f64> = marks.iter().map(|mark| mark.length).collect();
-        emit_curve_chain(
+        self.scene.dash_vertices += emit_curve_chain(
             &mut self.scene.strokes,
             curves,
             samples,
@@ -4231,6 +4237,7 @@ fn clip_viewport_depth(
         .extend(glyphs.into_iter().filter(|glyph| visible(glyph.anchor)));
 }
 
+/// Returns the vertices of the dashes it emitted (0 for a continuous chain).
 fn emit_chain(
     strokes: &mut Vec<Stroke>,
     points: &[Vector3],
@@ -4238,13 +4245,13 @@ fn emit_chain(
     style: std::sync::Arc<super::scene::Style>,
     source: EntityRef,
     path: DrawPath,
-) {
+) -> usize {
     if points.len() < 2 {
-        return;
+        return 0;
     }
     let length = polyline_length(points);
     if length <= 1e-12 {
-        return;
+        return 0;
     }
     let patterned = elements.iter().any(|element| element.abs() > 1e-12);
     if !patterned {
@@ -4257,8 +4264,9 @@ fn emit_chain(
             path,
             curves: Vec::new(),
         });
-        return;
+        return 0;
     }
+    let before = strokes.len();
     let runs = fit_runs(length, elements);
     for piece in runs_on_segments(points, &runs) {
         let (points, dot) = match piece {
@@ -4275,8 +4283,10 @@ fn emit_chain(
             curves: Vec::new(),
         });
     }
+    strokes[before..].iter().map(|stroke| stroke.points.len()).sum()
 }
 
+/// Returns the vertices of the dashes it emitted (0 for a continuous chain).
 fn emit_curve_chain(
     strokes: &mut Vec<Stroke>,
     curves: &[Curve],
@@ -4285,14 +4295,13 @@ fn emit_curve_chain(
     style: std::sync::Arc<super::scene::Style>,
     source: EntityRef,
     path: DrawPath,
-) {
+) -> usize {
     if curves.is_empty() {
-        emit_chain(strokes, samples, elements, style, source, path);
-        return;
+        return emit_chain(strokes, samples, elements, style, source, path);
     }
     let length = path_length(curves);
     if length <= 1e-12 {
-        return;
+        return 0;
     }
     let patterned = elements.iter().any(|element| element.abs() > 1e-12);
     if !patterned {
@@ -4313,8 +4322,9 @@ fn emit_curve_chain(
             path,
             curves: curves.to_vec(),
         });
-        return;
+        return 0;
     }
+    let before = strokes.len();
     for run in &fit_runs(length, elements) {
         match *run {
             Run::Dash { start, end } => {
@@ -4351,8 +4361,8 @@ fn emit_curve_chain(
             }
         }
     }
+    strokes[before..].iter().map(|stroke| stroke.points.len()).sum()
 }
-
 fn sort_table<'a>(
     doc: &'a CadDocument,
     record: &crate::tables::BlockRecord,
