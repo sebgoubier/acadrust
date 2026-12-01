@@ -766,7 +766,9 @@ fn elliptic_length(u: Vector3, v: Vector3, start: f64, sweep: f64) -> f64 {
     let (uu, vv, uv) = (u.dot(&u), v.dot(&v), u.dot(&v));
     let scale = (uu + vv).max(1e-300);
     if (uu - vv).abs() <= 1e-9 * scale && uv.abs() <= 1e-9 * scale {
-        return uu.sqrt() * sweep.abs();
+        // The speed at t = 0, as before: circles keep their previous lengths
+        // bit for bit.
+        return elliptic_speed(u, v, 0.0) * sweep.abs();
     }
     // Simpson's rule, on an even number of intervals of at most 1/64 turn.
     let steps = 2 * ((sweep.abs() * 32.0 / TAU).ceil() as usize).max(1);
