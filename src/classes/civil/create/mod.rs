@@ -42,6 +42,7 @@ mod support;
 mod templates;
 mod tin;
 mod tin_build;
+mod tin_fill;
 mod tree;
 mod user_properties;
 mod valignment_labels;
@@ -58,10 +59,10 @@ pub use intersection::{add_intersection, add_intersection_with, add_intersection
 pub use network::{add_pipe, add_pipe_network, add_pipe_of_family, add_structure, add_structure_of_family, connect_pipe, set_network_part_name, network_part_families, add_pipe_of_size, network_pipe_sizes};
 pub use network_structure_sizes::{add_structure_of_size, network_structure_size_fields, StructureSizeChoice};
 pub use pressure::{add_pressure_appurtenance, add_pressure_arc_pipe, add_pressure_cross, add_pressure_fitting, add_pressure_network, add_pressure_part, add_pressure_pipe, add_pressure_pipe_of_size, add_pressure_tee, connect_pressure_parts, pressure_part_descriptions};
-pub use groups::{add_point_group, add_point_group_query, set_point_group, set_point_group_draw_order, set_point_group_overrides, set_point_group_query, set_point_group_styles, Comparison, PointAttribute, PointQuery, QueryConstant, QueryExpression};
-pub use grading::{add_grading_group_named, add_grading_group_tree};
+pub use groups::{add_point_group, add_point_group_query, set_point_group, set_point_group_draw_order, set_point_group_overrides, set_point_group_query, set_point_group_styles, point_group_query, Comparison, PointAttribute, PointQuery, QueryConstant, QueryExpression};
+pub use grading::{add_grading_group_named, add_grading_group_tree, add_grading_group_with_members};
 pub use grading_entity::{add_grading_minimal, add_grading_pool_head, GradingSkeleton};
-pub use profile::{add_profile, add_profile_entities, add_profile_with_curves, add_static_profile, add_surface_profile, ProfileEntity, VerticalCurve, add_offset_profile};
+pub use profile::{add_profile, add_profile_entities, add_profile_with_curves, add_static_profile, add_surface_profile, add_surface_profile_with_chain, ProfileEntity, VerticalCurve, add_offset_profile};
 pub use profile_view::{add_profile_view, add_profile_view_with_bands, add_profile_view_with_range, add_profile_view_style, add_profile_view_with_style, add_profile_view_style_with};
 pub use bands::{BandKind, BandStagger, ProfileViewBand};
 pub use sample_lines::{add_sample_line, add_sample_line_through, add_sample_line_group, add_sections};
@@ -74,8 +75,8 @@ pub use stormwater::{
     stormwater_model_context, stormwater_schema_root, StormWaterComponentContext,
     StormWaterComponentVersions, StormWaterModelContext,
 };
-pub use points::{add_cogo_point, cogo_points, create_cogo_point, point_creation_layer, transformation_applied, NO_ELEVATION, remove_cogo_point, set_cogo_point, set_cogo_point_name, set_cogo_point_label_style};
+pub use points::{add_cogo_point, cogo_points, create_cogo_point, point_creation_layer, point_creation_settings, set_point_creation_settings, PointCreationSettings, transformation_applied, NO_ELEVATION, remove_cogo_point, set_cogo_point, set_cogo_point_name, set_cogo_point_label_style};
 pub use label_style::{add_label_style, add_point_label_style, label_style, LabelStyle};
 pub use support::ensure_civil;
 pub use user_properties::{add_point_choice_property, add_point_property, add_point_property_classification, point_properties, set_cogo_point_property};
-pub use tin::{add_empty_tin_surface, add_tin_surface, add_tin_surface_copy, add_tin_surface_hidden, add_tin_surface_with, add_tin_surface_with_hidden, add_tin_surface_with_properties, command_surface_style, default_surface_style, SurfaceProperties};
+pub use tin::{add_empty_tin_surface, add_tin_surface, add_tin_surface_copy, add_tin_surface_from_triangles, add_tin_surface_hidden, add_tin_surface_with, add_tin_surface_with_hidden, add_tin_surface_with_properties, command_surface_style, default_surface_style, SurfaceProperties};
