@@ -190,7 +190,7 @@ fn named_auxiliary_failures_are_preserved_in_strict_and_failsafe_reads() {
                         Some(ObjectType::Scale(_))
                     ));
                 }
-                match outcome.document.objects.get(&auxiliary).unwrap() {
+                match &outcome.document.objects[&auxiliary] {
                     ObjectType::Unknown {
                         type_name,
                         handle,
@@ -236,9 +236,7 @@ fn broken_common_metadata_and_wrong_handles_still_fail_strict_reads() {
             let (source, healthy, auxiliary, ..) =
                 auxiliary_fixture(DxfVersion::AC1032, name, 540, bad_common, wrong_identity);
             let bytes = DwgWriter::write_to_vec(&source).unwrap();
-            assert!(DwgReader::from_stream(Cursor::new(bytes.clone()))
-                .read()
-                .is_err());
+            DwgReader::from_stream(Cursor::new(bytes.clone())).read().unwrap_err();
             let recovered =
                 DwgReader::from_stream_with_options(Cursor::new(bytes), DwgReadOptions::failsafe())
                     .read_with_stats()
@@ -590,7 +588,7 @@ fn valid_mleader_context_still_decodes_to_fields_without_recovery() {
     };
     source
         .objects
-        .insert(auxiliary, ObjectType::ObjectContextData(object.clone()));
+        .insert(auxiliary, ObjectType::ObjectContextData(Box::new(object.clone())));
     let bytes = DwgWriter::write_to_vec(&source).unwrap();
     let outcome = DwgReader::from_stream(Cursor::new(bytes))
         .read_with_stats()
@@ -602,7 +600,7 @@ fn valid_mleader_context_still_decodes_to_fields_without_recovery() {
     native_object.uses_legacy_mleader_context_base = true;
     assert_eq!(
         outcome.document.objects[&auxiliary],
-        ObjectType::ObjectContextData(native_object)
+        ObjectType::ObjectContextData(Box::new(native_object))
     );
     assert_eq!(outcome.document.context_scales[&auxiliary], scale_handle);
 

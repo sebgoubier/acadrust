@@ -47,6 +47,8 @@ impl Walker {
     /// used by JUMP targets (`0x40000000` for BLOCKS and `0x80000000` for the
     /// extra stream).  The records we expose to the bridge use absolute file
     /// addresses, so compare both forms when a SEQEND arrives after a JUMP.
+    /// Some R12 writers leave the marker off for a SEQEND inside a BLOCK and
+    /// store only the owner's offset in the BLOCKS section, so accept that too.
     fn sequence_owner_matches(&self, raw: u32, address: u32) -> bool {
         if raw == address {
             return true;
@@ -64,7 +66,7 @@ impl Walker {
                 2 => 0x8000_0000,
                 _ => return false,
             };
-            raw == flag | offset
+            raw == flag | offset || (section == 1 && raw == offset)
         })
     }
 
@@ -116,7 +118,7 @@ impl Walker {
         let index = target
             .records
             .binary_search_by_key(&offset, |record| record.offset)
-            .map_err(|_| {
+            .map_err(|_insert_at| {
                 invalid(format!(
                     "AC1009 JUMP target {raw:#x} is not a record boundary"
                 ))

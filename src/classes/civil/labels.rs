@@ -6,7 +6,10 @@
 //! ```text
 //! BL 80, 0, 80, 80, 0, BL, 6-bit class tag    0b010010; 0b010110 adds 3 bits
 //! 16 raw bytes                                 (a GUID; zero in most records)
-//! BL 80, BL 80, BL 0x04BE0000, BL, 3 bits
+//! BL 80, BL 80, BL 0x04BE0000, BL, 3 bits      (3 bits 0b001: one more byte,
+//!                                             the surface contour class's
+//!                                             second form — see
+//!                                             [`LabelGroupRecord::form_byte`])
 //! BL n, n x label
 //! settings                                     (see [`settings`])
 //! B, BS 0x04BE                                 closes the record
@@ -48,6 +51,21 @@ const STATION: u32 = 0x0200_D020;
 /// the profile's ends) and a vertical curve (sag and crest curve labels).
 const PROFILE_ENTITY_KEYS: [u32; 4] = [0x0100_FC31, 0x0100_FC32, 0x0100_FC33, 0x0100_FC34];
 
+/// The key an alignment tangent or curve label names its alignment
+/// element by: the element's id (the application's 1-based element
+/// numbering, the geometry point groups' point-index key).
+const ELEMENT_INDEX: u32 = 0x0100_D61E;
+
+/// The key carrying an alignment tangent or curve label's anchor
+/// position as a fraction of its element's length (the geometry point
+/// groups' begin/end flag key; 0.0 an element's begin, 1.0 its end).
+const ELEMENT_RATIO: u32 = 0x0200_D61D;
+
+/// The carried long a spiral label keys beside its ratio and element
+/// (the tangent and curve labels' -1 key; the spiral records carry 273
+/// and 275 — its semantics are not proven from the records).
+const PI_LONG: u32 = 0x0100_D621;
+
 /// The label override property set (bytes C0 0C) and, in it, the dragged
 /// offset property: a type 9 value whose X and Y are the offset from the
 /// labelled point to the dragged label.
@@ -76,7 +94,7 @@ struct Record {
 }
 
 /// The record header (see the module docs).
-fn header(bits: &mut Bits) -> Option<()> {
+fn header(bits: &mut Bits<'_>) -> Option<()> {
     match super::alignment::class_header(bits)? {
         0b01_0010 => {}
         0b01_0110 => {
@@ -95,7 +113,7 @@ fn header(bits: &mut Bits) -> Option<()> {
 
 /// One property of an override block (see the module docs), and whether
 /// it is the block's last.
-fn property(bits: &mut Bits) -> Option<((u16, u8, Option<[f64; 3]>), bool)> {
+fn property(bits: &mut Bits<'_>) -> Option<((u16, u8, Option<[f64; 3]>), bool)> {
     let id = bits.raw_short_byte()?;
     let set = u16::from_le_bytes([bits.raw_short_byte()?, bits.raw_short_byte()?]);
     let mut value = None;
@@ -126,7 +144,7 @@ fn property(bits: &mut Bits) -> Option<((u16, u8, Option<[f64; 3]>), bool)> {
 }
 
 /// A label's fields up to its overrides; nested labels end there.
-fn node(bits: &mut Bits, depth: usize) -> Option<Label> {
+fn node(bits: &mut Bits<'_>, depth: usize) -> Option<Label> {
     (depth < NESTING).then_some(())?;
     let mut keys = Vec::new();
     for _ in 0..bits.bit_long()? {
@@ -150,7 +168,7 @@ fn node(bits: &mut Bits, depth: usize) -> Option<Label> {
     Some(Label { keys, properties: Vec::new() })
 }
 
-fn label(bits: &mut Bits) -> Option<Label> {
+fn label(bits: &mut Bits<'_>) -> Option<Label> {
     let mut label = node(bits, 0)?;
     for _ in 0..bits.bit_long()? {
         for _ in 0..bits.bit_long()? {
@@ -190,7 +208,7 @@ fn record(data: &[u8], start: usize, end: usize) -> Option<Record> {
 /// BL               label stagger: 0 none, 1 both sides, 2 right, 3 left
 /// BD, BD           the second is the stagger line height
 /// ```
-fn settings(bits: &mut Bits) -> Option<LabelDimensionAnchor> {
+fn settings(bits: &mut Bits<'_>) -> Option<LabelDimensionAnchor> {
     for _ in 0..bits.bit_long()? {
         read_key(bits)?;
     }
@@ -223,7 +241,7 @@ pub(super) fn dimension_anchor(data: &[u8], start: usize, end: usize) -> Option<
 
 /// The settings of a label group along an alignment, after [`settings`]:
 /// 3 bits, BD range start, BD range end.
-fn range(bits: &mut Bits) -> Option<()> {
+fn range(bits: &mut Bits<'_>) -> Option<()> {
     bits.bits_value(3)?;
     bits.bit_double()?;
     bits.bit_double()?;
@@ -231,7 +249,7 @@ fn range(bits: &mut Bits) -> Option<()> {
 }
 
 /// `B, BS 0x04BE` closing the record at its end.
-fn close(bits: &mut Bits) -> Option<()> {
+fn close(bits: &mut Bits<'_>) -> Option<()> {
     bits.bit()?;
     (bits.bit_short()? == 0x04BE && bits.remaining() == 0).then_some(())
 }
@@ -336,6 +354,190 @@ pub(super) fn geometry_point_refs(data: &[u8], start: usize, end: usize) -> Opti
                     }
                 }
                 Some(GeometryPointRef { index: index?, property: property?, flag })
+            })
+            .collect(),
+    )
+}
+
+/// One alignment element an alignment tangent or curve label names.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct AlignmentElementLabel {
+    /// The id of the parent alignment's element the label is on (key
+    /// `0x0100D61E`; the application's 1-based element ids — a tangent
+    /// label names a line element, a curve label an arc element).
+    pub index: i32,
+    /// The label's anchor position as a fraction of that element's
+    /// length (key `0x0200D61D`; 0.0 the element's begin, 1.0 its end,
+    /// 0.5 its middle).
+    pub ratio: f64,
+}
+
+/// The alignment elements an alignment tangent or curve label's labels
+/// name, in record order (the element-index `0x0100D61E` and anchor
+/// ratio `0x0200D61D` keys; live-verified across the corpus — every
+/// tangent label names a line element and every curve label an arc
+/// element of the alignment the record references). Labels that carry
+/// neither key are skipped.
+pub(super) fn element_labels(data: &[u8], start: usize, end: usize) -> Option<Vec<AlignmentElementLabel>> {
+    Some(
+        labels(data, start, end)?
+            .iter()
+            .filter_map(|label| {
+                let mut index = None;
+                let mut ratio = 0.0;
+                for (k, v, _) in &label.keys {
+                    match (*k, v) {
+                        (ELEMENT_INDEX, KeyValue::Long(i)) => index = Some(*i),
+                        (ELEMENT_RATIO, KeyValue::Double(d)) => ratio = *d,
+                        _ => {}
+                    }
+                }
+                Some(AlignmentElementLabel { index: index?, ratio })
+            })
+            .collect(),
+    )
+}
+
+/// The station offset key's point (the fixed-point anchor form: the
+/// label carries the point it sits at, a type `0x06` point key).
+const STAOFF_POINT: u32 = 0x0600_102B;
+/// The station offset key (the anchored anchor form's station double).
+const ANCHOR_STATION: u32 = 0x0200_D020;
+/// The offset key (the anchored anchor form's offset double).
+const ANCHOR_OFFSET: u32 = 0x0200_D022;
+
+/// A station offset label's anchor form (the two forms the application
+/// saves — the mcpthree `alsingle` series' records: the four created
+/// labels sit at a fixed point, the user's own labels anchor to a
+/// station and offset along the alignment).
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum StationOffsetAnchor {
+    /// The fixed-point form: the keyed point the label sits at (key
+    /// `0x0600102B`, drawing coordinates).
+    Fixed([f64; 2]),
+    /// The anchored form: the station (key `0x0200D020`) and offset
+    /// (key `0x0200D022`) doubles along the labelled alignment.
+    Anchored { station: f64, offset: f64 },
+}
+
+/// A station offset label (`AECC_STATION_OFFSET_LABEL`) by its fields.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct StationOffsetLabel {
+    /// The label's anchor form.
+    pub anchor: StationOffsetAnchor,
+    /// The dragged offset the record carries (the override property
+    /// `0x02` in set `C0 0C`, a type 9 value), as the record keeps it.
+    pub dragged: Option<[f64; 3]>,
+}
+
+/// The station offset labels of an `AECC_STATION_OFFSET_LABEL` record,
+/// in record order (the point `0x0600102B` / station `0x0200D020` /
+/// offset `0x0200D022` keys, the two anchor forms the application
+/// saves; the mcpthree `alsingle` series, 2026-12-14). `None` when a
+/// label carries neither form's keys.
+pub(super) fn station_offset_labels(data: &[u8], start: usize, end: usize) -> Option<Vec<StationOffsetLabel>> {
+    Some(
+        labels(data, start, end)?
+            .iter()
+            .filter_map(|label| {
+                let mut point = None;
+                let mut station = None;
+                let mut offset = None;
+                for (k, v, _) in &label.keys {
+                    match (*k, v) {
+                        (STAOFF_POINT, KeyValue::Point(p)) => point = Some(*p),
+                        (ANCHOR_STATION, KeyValue::Double(s)) => station = Some(*s),
+                        (ANCHOR_OFFSET, KeyValue::Double(o)) => offset = Some(*o),
+                        _ => {}
+                    }
+                }
+                let anchor = match (point, station, offset) {
+                    (Some([x, y]), _, _) => StationOffsetAnchor::Fixed([x, y]),
+                    (_, Some(s), Some(o)) => StationOffsetAnchor::Anchored { station: s, offset: o },
+                    _ => return None,
+                };
+                let dragged = label.properties.iter().find_map(|(set, id, value)| match (*set, *id, value) {
+                    (OVERRIDE_SET, DRAGGED_OFFSET, Some(v)) => Some(*v),
+                    _ => None,
+                });
+                Some(StationOffsetLabel { anchor, dragged })
+            })
+            .collect(),
+    )
+}
+
+/// One alignment spiral label's typed keys.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct AlignmentSpiralLabel {
+    /// The id of the parent alignment's spiral element the label is on
+    /// (key `0x0100D61E`).
+    pub index: i32,
+    /// The label's anchor position as a fraction of that element's
+    /// length (key `0x0200D61D`).
+    pub ratio: f64,
+    /// The carried anchor long (key `0x0100D621`; the series' records
+    /// carry 273 and 275, the tangent and curve labels -1 — its
+    /// semantics are not proven from the records).
+    pub anchor_long: i32,
+}
+
+/// The alignment spiral labels an `AECC_ALIGNMENT_SPIRAL_LABEL` record
+/// carries, in record order (the ratio `0x0200D61D`, carried long
+/// `0x0100D621` and element `0x0100D61E` keys). Labels that carry no
+/// element key are skipped.
+pub(super) fn spiral_labels(data: &[u8], start: usize, end: usize) -> Option<Vec<AlignmentSpiralLabel>> {
+    Some(
+        labels(data, start, end)?
+            .iter()
+            .filter_map(|label| {
+                let mut index = None;
+                let mut ratio = 0.0;
+                let mut anchor_long = 0;
+                for (k, v, _) in &label.keys {
+                    match (*k, v) {
+                        (ELEMENT_INDEX, KeyValue::Long(i)) => index = Some(*i),
+                        (ELEMENT_RATIO, KeyValue::Double(d)) => ratio = *d,
+                        (PI_LONG, KeyValue::Long(l)) => anchor_long = *l,
+                        _ => {}
+                    }
+                }
+                Some(AlignmentSpiralLabel { index: index?, ratio, anchor_long })
+            })
+            .collect(),
+    )
+}
+
+/// One alignment PI label's typed key (the tangent-intersect and
+/// indexed point-of-intersection classes).
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct AlignmentPiLabel {
+    /// The carried index of the labelled PI (key `0x0100D61E`; the
+    /// series' created records carry 4 and 5 — the record keeps the
+    /// value as it is, what it counts is not proven here).
+    pub index: i32,
+}
+
+/// The alignment PI labels an `AECC_ALIGNMENT_PI_LABEL` or
+/// `AECC_ALIGNMENT_INDEXED_PI_LABEL` record carries, in record order
+/// (the index key `0x0100D61E`). Labels that carry no index key are
+/// skipped.
+pub(super) fn pi_labels(data: &[u8], start: usize, end: usize) -> Option<Vec<AlignmentPiLabel>> {
+    Some(
+        labels(data, start, end)?
+            .iter()
+            .filter_map(|label| {
+                let mut index = None;
+                for (k, v, _) in &label.keys {
+                    if let (ELEMENT_INDEX, KeyValue::Long(i)) = (*k, v) {
+                        index = Some(*i);
+                    }
+                }
+                Some(AlignmentPiLabel { index: index? })
             })
             .collect(),
     )
@@ -501,26 +703,25 @@ pub fn parse_format(format: &str) -> Vec<LabelPart> {
             parts.push(LabelPart::NewLine);
             rest = after;
         } else if let Some(after) = rest.strip_prefix("<[") {
-            if let Some(close) = after.find("]>") {
-                let body = &after[..close];
-                let (id, options) = match body.find('(') {
-                    Some(open) => (&body[..open], body[open + 1..].trim_end_matches(')')),
+            if let Some((body, tail)) = after.split_once("]>") {
+                let (id, options) = match body.split_once('(') {
+                    Some((id, options)) => (id, options.trim_end_matches(')')),
                     None => (body, ""),
                 };
                 if let Ok(property) = id.trim().parse() {
                     flush(&mut text, &mut parts);
                     let options = options.split('|').filter_map(|o| o.trim().parse().ok()).collect();
                     parts.push(LabelPart::Field { property, options });
-                    rest = &after[close + 2..];
+                    rest = tail;
                     continue;
                 }
             }
             text.push_str("<[");
             rest = after;
         } else {
-            let ch = rest.chars().next().unwrap();
-            text.push(ch);
-            rest = &rest[ch.len_utf8()..];
+            let mut chars = rest.chars();
+            text.extend(chars.next());
+            rest = chars.as_str();
         }
     }
     flush(&mut text, &mut parts);
@@ -579,7 +780,7 @@ fn component_head(data: &[u8], start: usize, end: usize) -> Option<(f64, u32, us
 /// component's visibility), 8 flag bits, 32 bits more when flag 0x80 is
 /// clear, then the anchor point (4 bits) and 20 bits; then the block's
 /// fields open with `1000`. Returns the visibility and the anchor point.
-fn general_head(bits: &mut Bits) -> Option<(bool, u8)> {
+fn general_head(bits: &mut Bits<'_>) -> Option<(bool, u8)> {
     let lead = bits.bits_value(4)?;
     if bits.bits_value(8)? & 0x80 == 0 {
         bits.skip(32)?;
@@ -627,7 +828,7 @@ fn general_offsets(data: &[u8], at: usize, end: usize) -> Option<(f64, f64, f64,
 }
 
 /// A `CMC` color: BS, BL with the color method in its top byte, RC.
-fn color(bits: &mut Bits) -> Option<()> {
+fn color(bits: &mut Bits<'_>) -> Option<()> {
     bits.bit_short()?;
     let rgb = bits.bit_long()? as u32;
     matches!(rgb >> 24, 0xC0..=0xC3 | 0xC8).then_some(())?;
@@ -849,6 +1050,22 @@ pub struct LabelGroupSettings {
     pub stagger: u32,
 }
 
+/// The range a label record's class run opens with, right after the
+/// settings: the 3 flag bits, the range start, the range end (see
+/// [`range`]). Every alignment station-family group's and sample line
+/// label's corpus record opens its class run with this form — the empty
+/// groups with flags `0b111` and a `0.0`/`0.0` range, the vertical
+/// geometry point groups with labels with flags `0b100` and the
+/// alignment's stationing range — and the station equation, design speed
+/// and sample line runs end right there.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct LabelGroupRange {
+    pub flags: u8,
+    pub start: f64,
+    pub end: f64,
+}
+
 /// A whole label record, lossless (see the module docs for the layout).
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -868,6 +1085,12 @@ pub struct LabelGroupRecord {
     pub word: u32,
     /// The 3 trailing bits of the header (`0b010` in the writers' form).
     pub bits: u8,
+    /// An 8-bit field between the header and the label count, `Some`
+    /// only in records whose trailing 3 bits are `0b001` — the surface
+    /// contour class's second form carries it (`0b00000001` in every
+    /// sample so far); `None` in the plain form and in every other
+    /// label class so far.
+    pub form_byte: Option<u8>,
     /// The shared class header's own long, between the fixed
     /// `80, 0, 80, 80, 0` words and the class tag (`0x10025F04` in the
     /// writers' form).
@@ -902,13 +1125,16 @@ impl LabelGroupRecord {
     }
 }
 
-/// One class key read exactly: [`super::alignment::read_key`] with the
-/// text value required to be UTF-16 and the color key's index word
-/// required to be 0 (the codec writes 0; the value word carries the
-/// color).
-fn key_exact(bits: &mut Bits) -> Option<(u32, KeyValue)> {
+/// One class key read exactly, with the stream bit its value starts
+/// at — `bits`' position right after the key's own BL, so for a
+/// Double key the first of the BD's two form bits (see
+/// [`Bits::bit_double`]). The position is captured by the same read
+/// that returns the value: the record's grammar, not a scan.
+/// [`key_exact`] drops the position.
+fn key_exact_at(bits: &mut Bits<'_>) -> Option<(u32, usize, KeyValue)> {
     let key = bits.bit_long()? as u32;
-    let count = |bits: &mut Bits| usize::try_from(bits.bit_long()?).ok().filter(|n| *n <= bits.remaining() / 2);
+    let at = bits.pos;
+    let count = |bits: &mut Bits<'_>| usize::try_from(bits.bit_long()?).ok().filter(|n| *n <= bits.remaining() / 2);
     let value = match key >> 24 {
         0x01 | 0x0A | 0x0D => KeyValue::Long(bits.bit_long()?),
         0x02 => KeyValue::Double(bits.bit_double()?),
@@ -957,20 +1183,29 @@ fn key_exact(bits: &mut Bits) -> Option<(u32, KeyValue)> {
         }
         _ => return None,
     };
+    Some((key, at, value))
+}
+
+/// One class key read exactly: [`super::alignment::read_key`] with the
+/// text value required to be UTF-16 and the color key's index word
+/// required to be 0 (the codec writes 0; the value word carries the
+/// color).
+fn key_exact(bits: &mut Bits<'_>) -> Option<(u32, KeyValue)> {
+    let (key, _, value) = key_exact_at(bits)?;
     Some((key, value))
 }
 
 /// The record header, lossless (see the module docs): the shared class
 /// header, the 16 residual bytes, the `80, 80, 0x04BE0000` words, the
 /// long between them and the trailing 3 bits.
-fn header_full(bits: &mut Bits) -> Option<(u8, Option<u8>, [u8; 16], u32, u8, u32)> {
+fn header_full(bits: &mut Bits<'_>) -> Option<(u8, Option<u8>, [u8; 16], u32, u8, u32)> {
     for want in [80, 0, 80, 80, 0] {
         (bits.bit_long()? == want).then_some(())?;
     }
     let class_word = bits.bit_long()? as u32;
     let (tag, tag_bits) = match bits.bits_value(6)? {
         0b01_0010 => (0b01_0010, None),
-        0b01_0110 => (0b01_0110, Some(bits.bits_value(3)? as u8)),
+        0b01_0110 => (0b01_0110, Some(bits.bits_value(3)?)),
         _ => return None,
     };
     let mut guid = [0u8; 16];
@@ -981,27 +1216,35 @@ fn header_full(bits: &mut Bits) -> Option<(u8, Option<u8>, [u8; 16], u32, u8, u3
         (bits.bit_long()? == want).then_some(())?;
     }
     let word = bits.bit_long()? as u32;
-    let bits3 = bits.bits_value(3)? as u8;
+    let bits3 = bits.bits_value(3)?;
     Some((tag, tag_bits, guid, word, bits3, class_word))
 }
 
-/// A label node, lossless (see [`LabelNode`]).
-fn node_full(bits: &mut Bits, depth: usize) -> Option<LabelNode> {
+/// A label node, lossless (see [`LabelNode`]); each of the node's own
+/// keys' value positions is pushed to `keys_at` as the key is read
+/// (nested nodes' keys are the caller's business — the callers pass a
+/// fresh vector for them, so only top-level labels' keys are
+/// reported).
+fn node_full(bits: &mut Bits<'_>, depth: usize, keys_at: &mut Vec<(u32, usize)>) -> Option<LabelNode> {
     (depth < NESTING).then_some(())?;
     let mut keys = Vec::new();
     for _ in 0..bits.bit_long()? {
-        keys.push(key_exact(bits)?);
+        let (key, at, value) = key_exact_at(bits)?;
+        keys.push((key, value));
+        keys_at.push((key, at));
     }
-    let b2 = bits.bits_value(2)? as u8;
+    let b2 = bits.bits_value(2)?;
     let rc = bits.raw_short_byte()?;
     let flag = bits.bit_long()? as u32;
     let ids = (0..bits.bit_long()?).map(|_| bits.bit_long().map(|v| v as u32)).collect::<Option<Vec<_>>>()?;
-    let nested = (0..bits.bit_long()?).map(|_| node_full(bits, depth + 1)).collect::<Option<Vec<_>>>()?;
+    let nested = (0..bits.bit_long()?)
+        .map(|_| node_full(bits, depth + 1, &mut Vec::new()))
+        .collect::<Option<Vec<_>>>()?;
     Some(LabelNode { keys, head: (b2, rc, flag), ids, nested })
 }
 
 /// One override block's properties, lossless (see [`LabelOverrideBlock`]).
-fn property_full(bits: &mut Bits) -> Option<(LabelProperty, bool)> {
+fn property_full(bits: &mut Bits<'_>) -> Option<(LabelProperty, bool)> {
     let id = bits.raw_short_byte()?;
     let set = u16::from_le_bytes([bits.raw_short_byte()?, bits.raw_short_byte()?]);
     let value = match bits.bits_value(7)? {
@@ -1034,15 +1277,16 @@ fn property_full(bits: &mut Bits) -> Option<(LabelProperty, bool)> {
     Some((LabelProperty { id, set, value }, last))
 }
 
-/// A label with its overrides, lossless (see [`LabelGroupLabel`]).
-fn label_full(bits: &mut Bits) -> Option<LabelGroupLabel> {
-    let node = node_full(bits, 0)?;
+/// A label with its overrides, lossless (see [`LabelGroupLabel`]);
+/// the label's own node keys' value positions go to `keys_at`.
+fn label_full(bits: &mut Bits<'_>, keys_at: &mut Vec<(u32, usize)>) -> Option<LabelGroupLabel> {
+    let node = node_full(bits, 0, keys_at)?;
     let mut overrides = Vec::new();
     for _ in 0..bits.bit_long()? {
         let mut blocks = Vec::new();
         for _ in 0..bits.bit_long()? {
             let words = (bits.bit_long()? as u32, bits.bit_long()? as u32);
-            let b2 = bits.bits_value(2)? as u8;
+            let b2 = bits.bits_value(2)?;
             let rc = bits.raw_short_byte()?;
             (rc != 0).then_some(())?;
             let mut properties = Vec::new();
@@ -1061,7 +1305,7 @@ fn label_full(bits: &mut Bits) -> Option<LabelGroupLabel> {
 }
 
 /// The settings, lossless (see [`LabelGroupSettings`]).
-fn settings_full(bits: &mut Bits) -> Option<LabelGroupSettings> {
+fn settings_full(bits: &mut Bits<'_>) -> Option<LabelGroupSettings> {
     let mut keys = Vec::new();
     for _ in 0..bits.bit_long()? {
         keys.push(key_exact(bits)?);
@@ -1081,8 +1325,83 @@ fn settings_full(bits: &mut Bits) -> Option<LabelGroupSettings> {
 pub(super) fn record_full(data: &[u8], start: usize, end: usize) -> Option<LabelGroupRecord> {
     let mut bits = Bits::new(data, start, end);
     let (tag, tag_bits, guid, word, bits3, class_word) = header_full(&mut bits)?;
-    let labels = (0..bits.bit_long()?).map(|_| label_full(&mut bits)).collect::<Option<Vec<_>>>()?;
-    let settings = settings_full(&mut bits)?;
+    let (labels, settings, residual, residual_bits, close) = record_tail(&mut bits, end, &mut Vec::new())?;
+    Some(LabelGroupRecord {
+        tag,
+        tag_bits,
+        guid,
+        word,
+        bits: bits3,
+        form_byte: None,
+        class_word,
+        labels,
+        settings,
+        residual,
+        residual_bits,
+        close,
+    })
+}
+
+/// The stored labels' key positions in the record at `[start, end)` —
+/// the range a `label_group_record_at` read hands out: one entry per
+/// stored label, in walk order, each its node's keys in stored order
+/// as `(key id, the stream bit the value starts at)`. For a Double
+/// key that bit is the first of the BD's two form bits (see
+/// [`Bits::bit_double`]), so the BD's payload is read at that bit
+/// plus two. The position is captured by the same lossless key read
+/// that returns the value (`key_exact_at`) — the record's grammar,
+/// never a scan for a value. Only the top-level labels' own node keys
+/// are reported (nested nodes' keys are not). The walk is the grammar
+/// alone — it gates no class word — so its `None` rule is
+/// [`record_full`]'s: `None` exactly where
+/// `record_full(data, start, end)` returns `None`.
+pub(super) fn key_value_bits(data: &[u8], start: usize, end: usize) -> Option<Vec<Vec<(u32, usize)>>> {
+    let mut bits = Bits::new(data, start, end);
+    header_full(&mut bits)?;
+    let mut keys_at = Vec::new();
+    record_tail(&mut bits, end, &mut keys_at)?;
+    Some(keys_at)
+}
+
+/// The surface contour class's record: the shared grammar plus the
+/// 8-bit form field its `0b001` header form carries (see
+/// [`LabelGroupRecord::form_byte`]).
+pub(super) fn contour_record_full(data: &[u8], start: usize, end: usize) -> Option<LabelGroupRecord> {
+    let mut bits = Bits::new(data, start, end);
+    let (tag, tag_bits, guid, word, bits3, class_word) = header_full(&mut bits)?;
+    let form_byte = if bits3 == 0b001 { Some(bits.bits_value(8)?) } else { None };
+    let (labels, settings, residual, residual_bits, close) = record_tail(&mut bits, end, &mut Vec::new())?;
+    Some(LabelGroupRecord {
+        tag,
+        tag_bits,
+        guid,
+        word,
+        bits: bits3,
+        form_byte,
+        class_word,
+        labels,
+        settings,
+        residual,
+        residual_bits,
+        close,
+    })
+}
+
+/// A record's run after its header: the labels, the settings, the
+/// class's own residual run and the close; the close must fit before
+/// `end`.
+fn record_tail(
+    bits: &mut Bits<'_>,
+    end: usize,
+    keys_at: &mut Vec<Vec<(u32, usize)>>,
+) -> Option<(Vec<LabelGroupLabel>, LabelGroupSettings, Vec<u8>, usize, bool)> {
+    let mut labels = Vec::new();
+    for _ in 0..bits.bit_long()? {
+        let mut at = Vec::new();
+        labels.push(label_full(bits, &mut at)?);
+        keys_at.push(at);
+    }
+    let settings = settings_full(bits)?;
     (end >= bits.pos + 19).then_some(())?; // the close (B + BS 0x04BE) must fit
     let residual_bits = end - bits.pos - 19;
     let mut residual = Vec::new();
@@ -1095,7 +1414,18 @@ pub(super) fn record_full(data: &[u8], start: usize, end: usize) -> Option<Label
     }
     let close = bits.bit()?;
     (bits.bit_short()? == 0x04BE && bits.remaining() == 0).then_some(())?;
-    Some(LabelGroupRecord { tag, tag_bits, guid, word, bits: bits3, class_word, labels, settings, residual, residual_bits, close })
+    Some((labels, settings, residual, residual_bits, close))
+}
+
+/// The opening range of a decoded record's class run
+/// ([`LabelGroupRange`]); `None` when the run is shorter than the range.
+pub(super) fn class_run_range(record: &LabelGroupRecord) -> Option<LabelGroupRange> {
+    let mut bits = Bits::new(&record.residual, 0, record.residual_bits);
+    Some(LabelGroupRange {
+        flags: bits.bits_value(3)?,
+        start: bits.bit_double()?,
+        end: bits.bit_double()?,
+    })
 }
 
 // ---- The encoder side of the shared label grammar ----
@@ -1221,6 +1551,9 @@ pub(super) fn write_record(w: &mut crate::io::dwg::dwg_stream_writers::merged_wr
     }
     w.write_bit_long(record.word as i32);
     bit_run(w, &format!("{:03b}", record.bits));
+    if let Some(form) = record.form_byte {
+        w.write_byte(form);
+    }
     w.write_bit_long(record.labels.len() as i32);
     for label in &record.labels {
         write_label(w, label);
@@ -1295,7 +1628,7 @@ mod tests {
         let mut s: String = [80, 0, 80, 80, 0, 7].into_iter().map(bl).collect();
         s += "010010";
         s += &"0".repeat(128);
-        s + &bl(80) + &bl(80) + &bl(0x04BE_0000) + &bl(3) + "000"
+        [s, bl(80), bl(80), bl(0x04BE_0000), bl(3), "000".into()].concat()
     }
 
     /// A label at `station` naming profile entity `entity`, dragged by
@@ -1307,43 +1640,71 @@ mod tests {
     /// A nested label: one key, the 2 bits, RC, BL, its key ids and its
     /// own nested labels; nested labels carry no overrides.
     fn nested(inner: &[String]) -> String {
-        let s = bl(1) + &bl(0x0200_D61D) + &bd(1.0) + "00" + &rc(1) + &bl(0x1001) + &bl(1) + &bl(0x0200_D61D);
-        s + &bl(inner.len() as u32) + &inner.concat()
+        let s = [
+            bl(1),
+            bl(0x0200_D61D),
+            bd(1.0),
+            "00".into(),
+            rc(1),
+            bl(0x1001),
+            bl(1),
+            bl(0x0200_D61D),
+        ]
+        .concat();
+        [s, bl(inner.len() as u32), inner.concat()].concat()
     }
 
     /// [`label`] holding the `inner` nested labels.
     fn nesting(station: f64, entity: u32, drag: Option<(f64, f64)>, inner: &[String]) -> String {
-        let mut s = bl(2) + &bl(STATION) + &bd(station) + &bl(0x0100_FC31) + &bl(entity);
-        s += &("00".to_string() + &rc(0) + &bl(0));
-        s += &(bl(1) + &bl(5));
-        s += &(bl(inner.len() as u32) + &inner.concat());
+        let mut s = [bl(2), bl(STATION), bd(station), bl(0x0100_FC31), bl(entity)].concat();
+        s += &["00".to_owned(), rc(0), bl(0)].concat();
+        s += &[bl(1), bl(5)].concat();
+        s += &[bl(inner.len() as u32), inner.concat()].concat();
         match drag {
             None => s += &bl(0),
             Some((x, y)) => {
-                s += &(bl(1) + &bl(1) + &bl(0) + &bl(0) + "00" + &rc(8));
-                s += &(rc(DRAGGED_OFFSET) + &rc(0xC0) + &rc(0x0C) + "0001001");
-                s += &(bd(x) + &bd(y) + &bd(0.0) + "010");
+                s += &[bl(1), bl(1), bl(0), bl(0), "00".into(), rc(8)].concat();
+                s += &[rc(DRAGGED_OFFSET), rc(0xC0), rc(0x0C), "0001001".into()].concat();
+                s += &[bd(x), bd(y), bd(0.0), "010".into()].concat();
             }
         }
         s
     }
 
     fn settings() -> String {
-        bl(0) + &bl(69) + &bl(1) + &bd(0.0) + &bd(0.0) + &bl(0) + &bd(0.025) + &bd(0.05)
+        [
+            bl(0),
+            bl(69),
+            bl(1),
+            bd(0.0),
+            bd(0.0),
+            bl(0),
+            bd(0.025),
+            bd(0.05),
+        ]
+        .concat()
     }
 
     fn close() -> String {
-        "0".to_string() + "00" + &raw(&0x04BEu16.to_le_bytes())
+        format!("000{}", raw(&0x04BEu16.to_le_bytes()))
     }
 
     fn record(labels: &[String], tail: &str) -> (Vec<u8>, usize) {
-        let s = header() + &bl(labels.len() as u32) + &labels.concat() + &settings() + tail + &close();
+        let s = [
+            header(),
+            bl(labels.len() as u32),
+            labels.concat(),
+            settings(),
+            tail.to_owned(),
+            close(),
+        ]
+        .concat();
         (bytes(&s), s.len())
     }
 
     #[test]
     fn station_group_reads_its_labels_stations() {
-        let tail = "000".to_string() + &bd(0.0) + &bd(60.0) + &bd(20.0);
+        let tail = ["000".to_owned(), bd(0.0), bd(60.0), bd(20.0)].concat();
         let (data, end) = record(&[label(20.0, 0, None), label(40.0, 0, None)], &tail);
         assert_eq!(group_stations(&data, 0, end), Some(vec![20.0, 40.0]));
         assert_eq!(stations(&data, 0, end), Some(vec![20.0, 40.0]));
@@ -1353,19 +1714,35 @@ mod tests {
 
     #[test]
     fn geometry_point_kinds_are_low_bytes() {
-        let tail = "000".to_string() + &bd(0.0) + &bd(60.0) + &bl(2) + &bl(0x0101) + &bl(3);
+        let tail = [
+            "000".to_owned(),
+            bd(0.0),
+            bd(60.0),
+            bl(2),
+            bl(0x0101),
+            bl(3),
+        ]
+        .concat();
         let (data, end) = record(&[label(0.0, 0, None)], &tail);
         assert_eq!(group_point_kinds(&data, 0, end), Some(vec![1, 3]));
     }
 
     #[test]
     fn single_labels_are_anchored_by_their_settings() {
-        let tail = bd(12.5) + &bd(-4.0) + "000";
+        let tail = [bd(12.5), bd(-4.0), "000".into()].concat();
         let (data, end) = record(&[label(5.0, 0, None)], &tail);
         let a = anchor(&data, 0, end, false).unwrap();
         assert_eq!((a.x, a.y), (12.5, -4.0));
         assert_eq!(anchor(&data, 0, end, true), None);
-        let tail = bd(1.0) + &bd(2.0) + "000" + &bl(80) + &bl(80) + &bl(0x04BE_0000);
+        let tail = [
+            bd(1.0),
+            bd(2.0),
+            "000".into(),
+            bl(80),
+            bl(80),
+            bl(0x04BE_0000),
+        ]
+        .concat();
         let (data, end) = record(&[label(5.0, 0, None)], &tail);
         let a = anchor(&data, 0, end, true).unwrap();
         assert_eq!((a.x, a.y), (1.0, 2.0));
@@ -1390,6 +1767,42 @@ mod tests {
         }
     }
 
+    /// A tangent or curve label on element `index` at fraction `ratio`
+    /// (the corpus's label form: the ratio key, the -1 key, the
+    /// element-index key, the ids listing the three keys, head flag
+    /// 0x1001, no nested labels, no overrides).
+    fn element_label(index: u32, ratio: f64) -> String {
+        let mut s = [
+            bl(3),
+            bl(ELEMENT_RATIO),
+            bd(ratio),
+            bl(0x0100_D621),
+            bl(0xFFFF_FFFF),
+            bl(ELEMENT_INDEX),
+            bl(index),
+        ]
+        .concat();
+        s += &["00".to_owned(), rc(1), bl(0x1001)].concat();
+        s += &[bl(3), bl(ELEMENT_INDEX), bl(0x0100_D621), bl(ELEMENT_RATIO)].concat();
+        s += &[bl(0), bl(0)].concat();
+        s
+    }
+
+    #[test]
+    fn element_labels_read_their_index_and_ratio() {
+        let (data, end) = record(&[element_label(3, 0.5), element_label(7, 0.25)], "");
+        assert_eq!(
+            element_labels(&data, 0, end),
+            Some(vec![
+                AlignmentElementLabel { index: 3, ratio: 0.5 },
+                AlignmentElementLabel { index: 7, ratio: 0.25 },
+            ])
+        );
+        // A label that carries neither key reads as nothing, not an error.
+        let (data, end) = record(&[label(20.0, 0, None)], "");
+        assert_eq!(element_labels(&data, 0, end), Some(Vec::new()));
+    }
+
     #[test]
     fn nested_labels_are_read_past() {
         // A superelevation band label: its critical point, the point's two
@@ -1412,19 +1825,46 @@ mod tests {
 
     #[test]
     fn override_blocks_end_at_their_last_property() {
-        let prop = |id: u8, ty: &str, value: &str, last: bool| rc(id) + &rc(0xC0) + &rc(0x0C) + ty + value + if last { "010" } else { "000" };
-        let text: String = "<[1]>".encode_utf16().flat_map(|u| u.to_le_bytes()).map(rc).collect();
-        let mut s = bl(1) + &bl(STATION) + &bd(10.0) + "00" + &rc(1) + &bl(0x1003) + &bl(0) + &bl(0);
+        let prop = |id: u8, ty: &str, value: &str, last: bool| {
+            format!(
+                "{}{}{}{ty}{value}{}",
+                rc(id),
+                rc(0xC0),
+                rc(0x0C),
+                if last { "010" } else { "000" }
+            )
+        };
+        let text: String = "<[1]>"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .map(rc)
+            .collect();
+        let mut s = [
+            bl(1),
+            bl(STATION),
+            bd(10.0),
+            "00".into(),
+            rc(1),
+            bl(0x1003),
+            bl(0),
+            bl(0),
+        ]
+        .concat();
         // One override of two blocks: a reset flag and the drag (RC 16
         // over three properties, as one application drawing holds), then
         // a text override.
-        s += &(bl(1) + &bl(2));
-        s += &(bl(0) + &bl(0) + "00" + &rc(16));
+        s += &[bl(1), bl(2)].concat();
+        s += &[bl(0), bl(0), "00".into(), rc(16)].concat();
         s += &prop(0x5A, "0011001", &bl(1), false);
         s += &prop(0x04, "0000011", &rc(0), false);
-        s += &prop(DRAGGED_OFFSET, "0001001", &(bd(4.0) + &bd(-1.0) + &bd(0.0)), true);
-        s += &(bl(0) + &bl(0) + "00" + &rc(8));
-        s += &prop(0x2C, "0011000", &(bl(10) + &text), true);
+        s += &prop(
+            DRAGGED_OFFSET,
+            "0001001",
+            &[bd(4.0), bd(-1.0), bd(0.0)].concat(),
+            true,
+        );
+        s += &[bl(0), bl(0), "00".into(), rc(8)].concat();
+        s += &prop(0x2C, "0011000", &[bl(10), text].concat(), true);
         let (data, end) = record(&[s], "");
         assert_eq!(stations(&data, 0, end), Some(vec![10.0]));
         let d = dragged_offset(&data, 0, end).unwrap().unwrap();
@@ -1435,9 +1875,27 @@ mod tests {
     fn settings_hold_the_dimension_anchor_weeding_and_stagger() {
         // BL 69, BL 2 (below), BD 0.0625, BD weeding 12.5, BL stagger 2,
         // BD, BD; then a station group's range and increment.
-        let settings = bl(0) + &bl(69) + &bl(2) + &bd(0.0625) + &bd(12.5) + &bl(2) + &bd(0.025) + &bd(0.005);
-        let tail = "000".to_string() + &bd(0.0) + &bd(60.0) + &bd(20.0);
-        let s = header() + &bl(1) + &label(20.0, 0, None) + &settings + &tail + &close();
+        let settings = [
+            bl(0),
+            bl(69),
+            bl(2),
+            bd(0.0625),
+            bd(12.5),
+            bl(2),
+            bd(0.025),
+            bd(0.005),
+        ]
+        .concat();
+        let tail = ["000".to_owned(), bd(0.0), bd(60.0), bd(20.0)].concat();
+        let s = [
+            header(),
+            bl(1),
+            label(20.0, 0, None),
+            settings,
+            tail,
+            close(),
+        ]
+        .concat();
         let data = bytes(&s);
         assert_eq!(dimension_anchor(&data, 0, s.len()), Some(LabelDimensionAnchor { option: 2, value: 0.0625 }));
         assert_eq!(group_stations(&data, 0, s.len()), Some(vec![20.0]));
@@ -1446,33 +1904,87 @@ mod tests {
     #[test]
     fn a_128_bit_key_is_read_past() {
         // Sectional data band labels open with keys of type 0x15.
-        let mut s = bl(3) + &bl(0x1501_7822) + &"0".repeat(128) + &bl(0x0F01_7824) + &bl(STATION) + &bd(329.5);
-        s += &("00".to_string() + &rc(1) + &bl(0x9001) + &bl(0) + &bl(0) + &bl(0));
+        let mut s = [
+            bl(3),
+            bl(0x1501_7822),
+            "0".repeat(128),
+            bl(0x0F01_7824),
+            bl(STATION),
+            bd(329.5),
+        ]
+        .concat();
+        s += &["00".to_owned(), rc(1), bl(0x9001), bl(0), bl(0), bl(0)].concat();
         let (data, end) = record(&[s], "");
         assert_eq!(stations(&data, 0, end), Some(vec![329.5]));
     }
 
     #[test]
     fn general_head_reads_visibility_and_anchor_point() {
-        let s = "0100".to_string() + "10000000" + "1011" + &"0".repeat(20) + "1000";
+        let s = [
+            "0100".to_owned(),
+            "10000000".into(),
+            "1011".into(),
+            "0".repeat(20),
+            "1000".into(),
+        ]
+        .concat();
         let data = bytes(&s);
         let mut bits = Bits::new(&data, 0, s.len());
         assert_eq!(general_head(&mut bits), Some((true, 0b1011)));
         assert_eq!(bits.bits_value(4), Some(0b1000));
-        let s = "0000".to_string() + "00000000" + &"1".repeat(32) + "0010" + &"0".repeat(20);
+        let s = [
+            "0000".to_owned(),
+            "00000000".into(),
+            "1".repeat(32),
+            "0010".into(),
+            "0".repeat(20),
+        ]
+        .concat();
         let data = bytes(&s);
         assert_eq!(general_head(&mut Bits::new(&data, 0, s.len())), Some((false, 0b0010)));
     }
 
     #[test]
     fn offsets_follow_the_readable_bias() {
-        let head = "0100".to_string() + "10000000" + "0000" + &"0".repeat(20) + "1000";
-        let block = "0".to_string() + &bd(0.125) + &bd(0.0) + &bd(-0.0625) + &bd(0.0) + "0" + &bd(0.03125);
-        let normal = head.clone() + &bl(0).repeat(3) + &bl(1) + &bl(0) + &bl(0) + &block;
+        let head = [
+            "0100".to_owned(),
+            "10000000".into(),
+            "0000".into(),
+            "0".repeat(20),
+            "1000".into(),
+        ]
+        .concat();
+        let block = [
+            "0".to_owned(),
+            bd(0.125),
+            bd(0.0),
+            bd(-0.0625),
+            bd(0.0),
+            "0".into(),
+            bd(0.03125),
+        ]
+        .concat();
+        let normal = [
+            head.clone(),
+            bl(0).repeat(3),
+            bl(1),
+            bl(0),
+            bl(0),
+            block.clone(),
+        ]
+        .concat();
         let data = bytes(&normal);
         assert_eq!(general_offsets(&data, 0, normal.len()), Some((0.125, -0.0625, 0.03125, normal.len())));
         // A dragged-state copy writes its readable bias in full.
-        let turned = head + &bl(0).repeat(3) + &bl(1) + &bl(1) + &bd(1.919_862_177_193_762_5) + &block;
+        let turned = [
+            head,
+            bl(0).repeat(3),
+            bl(1),
+            bl(1),
+            bd(1.919_862_177_193_762_5),
+            block,
+        ]
+        .concat();
         let data = bytes(&turned);
         assert_eq!(general_offsets(&data, 0, turned.len()), Some((0.125, -0.0625, 0.03125, turned.len())));
     }
@@ -1480,10 +1992,10 @@ mod tests {
     #[test]
     fn content_is_a_terminated_utf16_string() {
         let units: String = "A\nb\0".encode_utf16().flat_map(|u| u.to_le_bytes()).map(rc).collect();
-        let s = bl(8) + &units;
+        let s = [bl(8), units].concat();
         let data = bytes(&s);
         assert_eq!(content(&data, 0, s.len()), Some(("A\nb".to_string(), s.len())));
-        let s = bl(2) + &rc(b'x') + &rc(0);
+        let s = [bl(2), rc(b'x'), rc(0)].concat();
         assert_eq!(content(&bytes(&s), 0, s.len()), None);
     }
 
@@ -1552,7 +2064,9 @@ mod tests {
     struct CurveCapture {
         kind: &'static str,
         profile: u64,
+        #[expect(dead_code, reason = "recorded with the capture; the tests read its class body only")]
         style: u64,
+        #[expect(dead_code, reason = "recorded with the capture; the tests read its class body only")]
         view: u64,
         start: usize,
         end: usize,
@@ -1905,7 +2419,7 @@ const STATION_CAPTURES: &[StationCapture] = &[
             let path = std::env::temp_dir().join(format!("rt_station_pin_{:?}_{}.dwg", kind, std::process::id()));
             DwgWriter::write_to_file(&path, &doc).unwrap();
             let back = DwgReader::from_file(&path).unwrap().read().unwrap();
-            let _ = std::fs::remove_file(&path);
+            std::fs::remove_file(&path).unwrap();
             let written = back
                 .entities()
                 .find_map(|e| match e {
@@ -2049,5 +2563,142 @@ const STATION_CAPTURES: &[StationCapture] = &[
             }
         }
         assert_eq!((standard, swapped, empty), (31, 3, 9));
+    }
+
+    /// The class run's opening range reads by its fields, and a run too
+    /// short for the range reads as none.
+    #[test]
+    fn class_run_range_reads_the_range_and_rejects_a_short_run() {
+        let record = LabelGroupRecord {
+            tag: 0b010010,
+            tag_bits: None,
+            guid: [0; 16],
+            word: 0x00FF_FFFF,
+            bits: 0b010,
+            class_word: 0x1002_5F04,
+            labels: Vec::new(),
+            settings: LabelGroupSettings { keys: Vec::new(), words: (69, 1), doubles: [0.0; 4], stagger: 0 },
+            residual: bytes("11101010"),
+            residual_bits: 7,
+            form_byte: None,
+            close: false,
+        };
+        // 3 flag bits, BD 1.0, BD 1.0 — the writers' range form
+        assert_eq!(class_run_range(&record), Some(LabelGroupRange { flags: 0b111, start: 1.0, end: 1.0 }));
+        // an empty class run has no range
+        let empty = LabelGroupRecord { residual: Vec::new(), residual_bits: 0, ..record };
+        assert_eq!(class_run_range(&empty), None);
+    }
+
+    /// The five label classes the application saves as groups — the
+    /// alignment's station equations, design speeds, superelevation
+    /// critical points and vertical geometry points, and the sample
+    /// line's labels — decode by the shared grammar from every corpus
+    /// record, re-encode bit for bit at their recorded positions, and
+    /// open their class run with the same range. Runs only with the
+    /// corpus mounted (`ACADRUST_CIVIL_TUTORIALS_DIR`).
+    #[test]
+    fn the_application_saved_label_groups_decode_and_verify() {
+        use crate::entities::{EntityType, ExtendedEntityData};
+
+        // class: (DXF name, the settings' key block, the settings doubles
+        // the corpus carries — the vertical geometry point records carry
+        // either default, the metric one or the foot one)
+        const FORMS: [(&str, u32, &[&[f64; 4]]); 5] = [
+            ("AECC_ALIGNMENT_STAEQU_LABEL_GROUP", 0x0F00_B404, &[&[0.0, 0.0, 0.025, 0.05]]),
+            ("AECC_ALIGNMENT_DESIGNSPEED_LABEL_GROUP", 0x0F00_B405, &[&[0.0, 0.0, 0.025, 0.05]]),
+            ("AECC_ALIGNMENT_SUPERELEVATION_LABEL_GROUP", 0x0F00_B40B, &[&[0.0, 0.0, 0.025, 0.05]]),
+            (
+                "AECC_ALIGNMENT_VAGEOMPOINT_LABELING",
+                0x0F00_B600,
+                &[&[0.0, 0.0, 0.025, 0.05], &[0.0, 0.0, 1.0 / 12.0, 1.0 / 6.0]],
+            ),
+            ("AECC_SAMPLELINE_LABELING", 0x1002_A00F, &[&[0.0, 0.0, 1.0 / 12.0, 1.0 / 6.0]]),
+        ];
+        let Some(dir) = std::env::var_os("ACADRUST_CIVIL_TUTORIALS_DIR") else { return };
+        let mut files = Vec::new();
+        collect_dwgs(std::path::Path::new(&dir), &mut files);
+        files.sort();
+        let mut histograms: [std::collections::BTreeMap<usize, usize>; 5] = Default::default();
+        for file in &files {
+            let Ok(mut reader) = crate::io::dwg::DwgReader::from_file(file) else { continue };
+            let Ok(doc) = reader.read() else { continue };
+            for e in doc.entities() {
+                let EntityType::Extended(x) = e else { continue };
+                let ExtendedEntityData::Arch(a) = &x.data else { continue };
+                let Some(slot) = FORMS.iter().position(|(name, _, _)| a.dxf_name == *name) else { continue };
+                let (_, key, allowed_doubles) = FORMS[slot];
+                let record = match slot {
+                    0 => a.sta_equation_label_record(),
+                    1 => a.design_speed_label_record(),
+                    2 => a.superelevation_label_record(),
+                    3 => a.va_geom_point_label_record(),
+                    _ => a.sample_line_label_record(),
+                }
+                .expect("the record decodes");
+                assert_eq!(record.settings.keys, vec![(key, KeyValue::None)], "{}: the class's settings key", a.dxf_name);
+                assert_eq!(record.settings.words, (69u32, 1), "{}: the settings words", a.dxf_name);
+                assert_eq!(record.settings.stagger, 0, "{}: the settings stagger", a.dxf_name);
+                assert!(
+                    allowed_doubles.contains(&&record.settings.doubles),
+                    "{}: the settings doubles {:?}",
+                    a.dxf_name,
+                    record.settings.doubles
+                );
+                assert_eq!(record.class_word, 0x1002_5F04, "{}: the class header's word", a.dxf_name);
+                assert_eq!(record.word, 0x00FF_FFFF, "{}: the header's word", a.dxf_name);
+                assert_eq!(
+                    a.label_group_range(),
+                    Some(if slot == 3 && !record.labels.is_empty() {
+                        // the vertical geometry point groups with labels
+                        // carry the alignment's stationing range; the
+                        // corpus's three such class runs are identical
+                        LabelGroupRange { flags: 0b100, start: 0.0, end: 1462.331_274_150_979_7 }
+                    } else {
+                        LabelGroupRange { flags: 0b111, start: 0.0, end: 0.0 }
+                    }),
+                    "{}: the class run's range",
+                    a.dxf_name
+                );
+                *histograms[slot].entry(record.labels.len()).or_insert(0) += 1;
+                // the record re-encodes bit for bit at its recorded position
+                let Some((decoded, start, end)) = a.label_group_record_at() else {
+                    panic!("{}: reads at a position", a.dxf_name);
+                };
+                let out = decoded.encoded();
+                let raw = a.raw_dwg_data.as_deref().expect("raw body");
+                for i in 0..(end - start) {
+                    let got = (out[i / 8] >> (7 - (i % 8))) & 1;
+                    let at = start + i;
+                    let want = (raw[at / 8] >> (7 - (at % 8))) & 1;
+                    assert_eq!(got, want, "{}: re-encode bit {i}", a.dxf_name);
+                }
+            }
+        }
+        // the corpus's records per class, by their label counts
+        let expected: [&[(usize, usize)]; 5] = [
+            &[(0, 25)],
+            &[(0, 20), (1, 5)],
+            &[(0, 1), (42, 4)],
+            &[(0, 36), (12, 3)],
+            &[(0, 1), (19, 1), (32, 2), (91, 6), (132, 2)],
+        ];
+        for (slot, want) in expected.iter().enumerate() {
+            let got: Vec<(usize, usize)> = histograms[slot].iter().map(|(labels, count)| (*labels, *count)).collect();
+            assert_eq!(got, *want, "{}: the corpus's label counts", FORMS[slot].0);
+        }
+    }
+
+    /// The corpus's drawings: every `.dwg` under the mounted directory.
+    fn collect_dwgs(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_dwgs(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("dwg")) {
+                out.push(path);
+            }
+        }
     }
 }

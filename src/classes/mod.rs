@@ -162,21 +162,24 @@ impl DxfClassCollection {
         if let Some(&idx) = self.name_index.get(&key) {
             self.entries[idx].instance_count = class.instance_count;
         } else {
-            if class.class_number < 500 {
-                // Its position names it, unless a source class already holds
-                // that number; two classes must never share one.
-                let positional = 500 + self.entries.len() as i16;
-                class.class_number = if self.entries.iter().any(|c| c.class_number == positional) {
-                    self.entries
-                        .iter()
-                        .map(|c| c.class_number)
-                        .max()
-                        .unwrap_or(499)
-                        + 1
-                } else {
-                    positional
-                };
-            }
+            // A new entry is numbered by its position, whatever number it
+            // brings: a class copied from another document (a block imported
+            // with its graph) carries that document's number, which here may
+            // belong to another class; readers resolve a record's type code by
+            // position, so records of one class would read as another.
+            // If a source class already holds that number, take the next free
+            // one; two classes must never share one.
+            let positional = 500 + self.entries.len() as i16;
+            class.class_number = if self.entries.iter().any(|c| c.class_number == positional) {
+                self.entries
+                    .iter()
+                    .map(|c| c.class_number)
+                    .max()
+                    .unwrap_or(499)
+                    + 1
+            } else {
+                positional
+            };
             let idx = self.entries.len();
             self.name_index.insert(key, idx);
             self.entries.push(class);
@@ -399,14 +402,14 @@ pub(crate) fn default_classes() -> Vec<DxfClass> {
             true,
         ),
         (
-            "ACDBPOINTCLOUD",
+            "POINTCLOUD",
             "AcDbPointCloud",
             0,
             "AcDbPointCloudObj",
             true,
         ),
         (
-            "ACDBPOINTCLOUDEX",
+            "POINTCLOUDEX",
             "AcDbPointCloudEx",
             0,
             "AcDbPointCloudObj",
@@ -663,17 +666,19 @@ pub(crate) fn default_classes() -> Vec<DxfClass> {
         ("ACDBMOTIONPATH", "AcDbMotionPath", 0, "SCENEOE", false),
         ("ACDBPOINTPATH", "AcDbPointPath", 0, "SCENEOE", false),
         ("TVDEVICEPROPERTIES", "AcDbTvDeviceProperties", 0, "SCENEOE", false),
-        ("ACDBPOINTCLOUDDEF", "AcDbPointCloudDef", 0, "AcDbPointCloudObj", false),
-        ("ACDBPOINTCLOUDDEF_EX", "AcDbPointCloudDefEx", 1024, "AcDbPointCloudObj", false),
-        ("ACDBPOINTCLOUDDEF_REACTOR", "AcDbPointCloudDefReactor", 0, "AcDbPointCloudObj", false),
-        ("ACDBPOINTCLOUDDEF_REACTOR_EX", "AcDbPointCloudDefReactorEx", 1025, "AcDbPointCloudObj", false),
-        ("ACDBPOINTCLOUDCOLORMAP", "AcDbPointCloudColorMap", 1025, "AcDbPointCloudObj", false),
+        ("POINTCLOUDDEF", "AcDbPointCloudDef", 0, "AcDbPointCloudObj", false),
+        ("POINTCLOUDDEFEX", "AcDbPointCloudDefEx", 1024, "AcDbPointCloudObj", false),
+        ("POINTCLOUDDEF_REACTOR", "AcDbPointCloudDefReactor", 0, "AcDbPointCloudObj", false),
+        ("POINTCLOUDDEF_REACTOR_EX", "AcDbPointCloudDefReactorEx", 1025, "AcDbPointCloudObj", false),
+        ("POINTCLOUDCOLORMAP", "AcDbPointCloudColorMap", 1025, "AcDbPointCloudObj", false),
         ("NAVISWORKSMODELDEF", "AcDbNavisworksModelDef", 0, "ObjectDBX Classes", false),
         ("CONTEXTDATAMANAGER", "AcDbContextDataManager", 0, "ObjectDBX Classes", false),
         ("DATATABLE", "AcDbDataTable", 0, "ObjectDBX Classes", false),
         ("DATALINK", "AcDbDataLink", 0, "ObjectDBX Classes", false),
         ("ACDBPERSSUBENTMANAGER", "AcDbPersSubentManager", 0, "ObjectDBX Classes", false),
-        ("GEOMAPIMAGE", "AcDbGeomapImage", 0, "ObjectDBX Classes", false),
+        // As a real drawing declares it, an entity (#981). The DWG writer turns
+        // the entity flag off when it writes the crate's own map object.
+        ("GEOMAPIMAGE", "AcDbGeoMap", 1, "AcGeolocationObj", true),
         ("ACDBDETAILVIEWSTYLE", "AcDbDetailViewStyle", 0, "ObjectDBX Classes", false),
         ("ACDBSECTIONVIEWSTYLE", "AcDbSectionViewStyle", 0, "ObjectDBX Classes", false),
         ("ACAD_PROXY_ENTITY_WRAPPER", "AcDbProxyEntityWrapper", 0, "ObjectDBX Classes", true),
@@ -704,7 +709,7 @@ pub(crate) fn default_classes() -> Vec<DxfClass> {
         ("ACDB_ANGDIMOBJECTCONTEXTDATA_CLASS", "AcDbAngularDimensionObjectContextData", 0, "ObjectDBX Classes", false),
         ("ACDB_DMDIMOBJECTCONTEXTDATA_CLASS", "AcDbDiametricDimensionObjectContextData", 0, "ObjectDBX Classes", false),
         ("ACDB_RADIMOBJECTCONTEXTDATA_CLASS", "AcDbRadialDimensionObjectContextData", 0, "ObjectDBX Classes", false),
-        ("ACDB_RADIMLGOBJECTCONTEXTDATA_CLASS", "AcDbRadialDimensionLargeObjectContextData", 0, "ObjectDBX Classes", false),
+        ("ACDB_RADIMLRGOBJECTCONTEXTDATA_CLASS", "AcDbRadialDimensionLargeObjectContextData", 0, "ObjectDBX Classes", false),
         ("ACDB_ORDDIMOBJECTCONTEXTDATA_CLASS", "AcDbOrdinateDimensionObjectContextData", 0, "ObjectDBX Classes", false),
         ("ACDB_MLEADEROBJECTCONTEXTDATA_CLASS", "AcDbMLeaderObjectContextData", 0, "ObjectDBX Classes", false),
         ("ACDB_MTEXTATTRIBUTEOBJECTCONTEXTDATA_CLASS", "AcDbMTextAttributeObjectContextData", 0, "ObjectDBX Classes", false),
@@ -792,6 +797,25 @@ pub(crate) fn default_classes() -> Vec<DxfClass> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn add_or_update_renumbers_a_foreign_class_number() {
+        let mut classes = DxfClassCollection::new();
+        for i in 0..40 {
+            let mut c = DxfClass::new(format!("SOURCE_{i}"), format!("AcDbSource{i}"));
+            c.class_number = 500 + i as i16;
+            classes.push_preserving(c);
+        }
+        // Copied from another document where it was number 537.
+        let mut foreign = DxfClass::new("BLOCKALIGNMENTPARAMETER", "AcDbBlockAlignmentParameter");
+        foreign.class_number = 537;
+        classes.add_or_update(foreign);
+        let numbers: Vec<i16> = classes.iter().map(|c| c.class_number).collect();
+        let unique: std::collections::HashSet<_> = numbers.iter().collect();
+        assert_eq!(unique.len(), numbers.len(), "class numbers must stay unique: {numbers:?}");
+        assert_eq!(classes.get_by_name("BLOCKALIGNMENTPARAMETER").unwrap().class_number, 540);
+        assert_eq!(classes.get_by_name("SOURCE_37").unwrap().class_number, 537);
+    }
 
     #[test]
     fn test_dxf_class_creation() {

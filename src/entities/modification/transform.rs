@@ -3,9 +3,9 @@
 //! Each entity's transformation logic is defined here as a standalone
 //! function, and [`EntityType`] exposes a convenience dispatch method.
 
-use crate::entities::solid3d::AcisData;
 use crate::entities::*;
-use crate::types::{Matrix3, Transform, Vector2, Vector3};
+use crate::types::{Matrix3, Vector2};
+use std::fmt::Write as _;
 
 /// Compose `transform` into an ACIS body's placement (the SAT `transform`
 /// record) so the solid's actual geometry moves/rotates/scales, instead of
@@ -61,7 +61,7 @@ pub(crate) fn compose_acis_placement(acis: &mut AcisData, transform: &Transform)
     // Keep binary token types and modeler metadata when changing placement.
     // A SAB -> SAT -> SAB conversion can lose typed native fields.
     if acis.is_binary {
-        acis.sab_data = crate::entities::acis::SabWriter::write(&doc);
+        acis.sab_data = acis::SabWriter::write(&doc);
         acis.sat_data.clear();
     } else {
         acis.sat_data = AcisData::strip_sat_terminator(&doc.to_sat_string());
@@ -404,27 +404,23 @@ pub(crate) fn scale_inline_heights(contents: &mut String, factor: f64) {
     }
     let mut out = String::with_capacity(contents.len());
     let mut rest = contents.as_str();
-    while let Some(i) = rest.find('\\') {
-        out.push_str(&rest[..i]);
-        rest = &rest[i..];
-        let next = rest[1..].chars().next();
-        if next == Some('H') {
-            if let Some(end) = rest.find(';') {
-                let value = &rest[2..end];
-                if !value.ends_with(['x', 'X']) {
-                    if let Ok(h) = value.trim().parse::<f64>() {
-                        out.push_str(&format!("\\H{};", h * factor));
-                        rest = &rest[end + 1..];
-                        continue;
-                    }
+    while let Some((before, code)) = rest.split_once('\\') {
+        out.push_str(before);
+        if let Some((value, after)) = code.strip_prefix('H').and_then(|c| c.split_once(';')) {
+            if !value.ends_with(['x', 'X']) {
+                if let Ok(h) = value.trim().parse::<f64>() {
+                    write!(out, "\\H{};", h * factor).unwrap();
+                    rest = after;
+                    continue;
                 }
             }
         }
         // Any other code (or `\\`) is copied with its next char so an
         // escaped backslash never starts a code.
-        let len = 1 + next.map_or(0, char::len_utf8);
-        out.push_str(&rest[..len]);
-        rest = &rest[len..];
+        let mut chars = code.chars();
+        out.push('\\');
+        out.extend(chars.next());
+        rest = chars.as_str();
     }
     out.push_str(rest);
     *contents = out;
@@ -510,6 +506,15 @@ fn same_plane(old_normal: Vector3, new_normal: Vector3) -> bool {
     (old_normal - new_normal).length_squared() < 1e-18
 }
 
+/// Group 12 offsets a dimension's drawn block. A zero offset stays zero when the transform turns or
+/// scales: moved as a point it would take the pivot's own movement, which the block does not make.
+fn moves_block_offset(transform: &Transform, offset: Vector3) -> bool {
+    let turns = [Vector3::UNIT_X, Vector3::UNIT_Y]
+        .into_iter()
+        .any(|axis| (transform.apply_rotation(axis) - axis).length_squared() > 1e-18);
+    !turns || offset.length_squared() > 1e-18
+}
+
 pub(crate) fn transform_dimension(e: &mut Dimension, transform: &Transform) {
     e.base_mut().common.raw_record = None;
     if let Dimension::Ordinate(d) = e {
@@ -529,7 +534,9 @@ pub(crate) fn transform_dimension(e: &mut Dimension, transform: &Transform) {
 
         let new_normal = transform_normal(transform, old_normal);
         let (old_ocs, new_wcs_to_ocs) = ocs_pair(old_normal, new_normal);
-        d.base.insertion_point = new_wcs_to_ocs * transform.apply(old_ocs * d.base.insertion_point);
+        if moves_block_offset(transform, d.base.insertion_point) {
+            d.base.insertion_point = new_wcs_to_ocs * transform.apply(old_ocs * d.base.insertion_point);
+        }
         d.base.normal = new_normal;
 
         // The horizontal direction is fixed in the plane: a rotate or mirror
@@ -578,12 +585,17 @@ pub(crate) fn transform_dimension(e: &mut Dimension, transform: &Transform) {
             transform,
         )
     };
-    let insertion_rotation = transform_dimension_angle(
-        old_normal,
-        new_normal,
-        e.base().insertion_rotation,
-        transform,
-    );
+    // AutoCAD's MIRROR leaves the block rotation (group 54) as it was.
+    let insertion_rotation = if is_reflecting(transform) {
+        e.base().insertion_rotation
+    } else {
+        transform_dimension_angle(
+            old_normal,
+            new_normal,
+            e.base().insertion_rotation,
+            transform,
+        )
+    };
     let linear_angles = match e {
         // An oblique angle of 0 means extension lines square to the
         // dimension line, which they stay whatever turns the dimension.
@@ -604,11 +616,14 @@ pub(crate) fn transform_dimension(e: &mut Dimension, transform: &Transform) {
         let base = e.base_mut();
         base.text_middle_point = transform.apply(base.text_middle_point);
         let (old_ocs, new_wcs_to_ocs) = ocs_pair(old_normal, new_normal);
-        base.insertion_point = new_wcs_to_ocs * transform.apply(old_ocs * base.insertion_point);
+        // A block drawn in place stays put: its rotation (group 54) would turn it about the origin.
+        if moves_block_offset(transform, base.insertion_point) {
+            base.insertion_point = new_wcs_to_ocs * transform.apply(old_ocs * base.insertion_point);
+            base.insertion_rotation = insertion_rotation;
+        }
         base.normal = new_normal;
         base.text_rotation = text_rotation;
         base.horizontal_direction = horizontal_direction;
-        base.insertion_rotation = insertion_rotation;
     }
 
     match e {
@@ -655,6 +670,7 @@ pub(crate) fn transform_dimension(e: &mut Dimension, transform: &Transform) {
             d.override_center = transform.apply(d.override_center);
             d.jog_point = transform.apply(d.jog_point);
         }
+        #[expect(clippy::unreachable, reason = "ordinate dimensions return early above")]
         Dimension::Ordinate(_) => unreachable!(),
     }
     e.base_mut().actual_measurement = e.stored_measurement();
@@ -1345,9 +1361,9 @@ pub(crate) fn transform_body(e: &mut Body, transform: &Transform) {
 }
 
 /// Keep embedded loft curves in their local frame while moving their placement.
-pub(crate) fn transform_loft_placement(e: &mut crate::entities::Surface, transform: &Transform) {
+pub(crate) fn transform_loft_placement(e: &mut Surface, transform: &Transform) {
     e.common.raw_record = None;
-    if let crate::entities::SurfaceData::Lofted { loft_transform, .. } = &mut e.surface_data {
+    if let SurfaceData::Lofted { loft_transform, .. } = &mut e.surface_data {
         let previous = *loft_transform;
         *loft_transform = std::array::from_fn(|index| {
             let row = index % 4;
@@ -1359,7 +1375,7 @@ pub(crate) fn transform_loft_placement(e: &mut crate::entities::Surface, transfo
     }
 }
 
-pub(crate) fn transform_surface(e: &mut crate::entities::Surface, transform: &Transform) {
+pub(crate) fn transform_surface(e: &mut Surface, transform: &Transform) {
     e.common.raw_record = None;
     transform_loft_placement(e, transform);
     e.point_of_reference = transform.apply(e.point_of_reference);
@@ -1486,7 +1502,7 @@ pub(crate) fn transform_ole2frame(e: &mut Ole2Frame, transform: &Transform) {
     e.common.raw_record = None;
     e.upper_left_corner = transform.apply(e.upper_left_corner);
     e.lower_right_corner = transform.apply(e.lower_right_corner);
-    if let crate::entities::OleFrameEnvelope::Geometry {
+    if let OleFrameEnvelope::Geometry {
         upper_right,
         lower_left,
         ..
@@ -1592,7 +1608,7 @@ impl EntityType {
         }
         // Unknown records have no geometry for their XDATA to follow.
         if !matches!(self, EntityType::Unknown(_)) {
-            let _ = self.common_mut().extended_data.apply_transform(transform);
+            self.common_mut().extended_data.apply_transform(transform);
         }
         // Applying a semantic transform invalidates verbatim DWG provenance;
         // unknown entities have no editable geometry and keep their payload.
@@ -1625,7 +1641,6 @@ impl EntityType {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::Vector3;
 
     #[test]
     fn test_transform_line() {
@@ -1696,7 +1711,7 @@ mod tests {
         );
 
         let Dimension::Linear(linear) = dimension else {
-            unreachable!()
+            panic!("expected Dimension::Linear")
         };
         assert_vector_near(linear.second_point, Vector3::new(0.0, 0.0, -10.0));
         assert_vector_near(linear.base.normal, Vector3::UNIT_X);
@@ -1716,7 +1731,7 @@ mod tests {
             &Transform::from_rotation(Vector3::UNIT_Z, std::f64::consts::FRAC_PI_2),
         );
         let Dimension::Linear(linear) = dimension else {
-            unreachable!()
+            panic!("expected Dimension::Linear")
         };
         assert!((linear.rotation - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
         assert_eq!(linear.ext_line_rotation, 0.0);
@@ -1737,7 +1752,7 @@ mod tests {
         transform_dimension(&mut dimension, &reflection);
 
         let Dimension::Linear(linear) = dimension else {
-            unreachable!()
+            panic!("expected Dimension::Linear")
         };
         assert_vector_near(linear.definition_point, Vector3::new(0.0, -1.0, 0.0));
         assert!((linear.measurement() - 10.0).abs() < 1e-9);
@@ -1906,9 +1921,9 @@ mod tests {
     #[test]
     fn test_reflecting_transform_negates_lwpolyline_bulge() {
         let mut lw = LwPolyline::new();
-        let mut v0 = LwVertex::new(crate::types::Vector2::new(0.0, 0.0));
+        let mut v0 = LwVertex::new(Vector2::new(0.0, 0.0));
         v0.bulge = 0.5;
-        let mut v1 = LwVertex::new(crate::types::Vector2::new(10.0, 0.0));
+        let mut v1 = LwVertex::new(Vector2::new(10.0, 0.0));
         v1.bulge = -0.3;
         lw.add_vertex(v0);
         lw.add_vertex(v1);
@@ -1939,11 +1954,11 @@ mod tests {
     fn test_transform_scales_polyline_widths() {
         let mut lw = LwPolyline::new();
         lw.constant_width = 1.0;
-        let mut v0 = LwVertex::new(crate::types::Vector2::new(0.0, 0.0));
+        let mut v0 = LwVertex::new(Vector2::new(0.0, 0.0));
         v0.start_width = 0.5;
         v0.end_width = 2.0;
         lw.add_vertex(v0);
-        lw.add_vertex(LwVertex::new(crate::types::Vector2::new(10.0, 0.0)));
+        lw.add_vertex(LwVertex::new(Vector2::new(10.0, 0.0)));
 
         let mut pl = Polyline2D::new();
         pl.start_width = 1.0;

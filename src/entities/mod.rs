@@ -124,7 +124,8 @@ pub use polyline3d::{Polyline3D, Polyline3DFlags, Vertex3DPolyline};
 pub use proxy_graphics::{
     CheckedProxyGraphicRecord, CheckedProxyGraphics, ProxyGraphicCommand, ProxyGraphicError,
     ProxyGraphicErrorReason, ProxyGraphicRecord, ProxyGraphics, ProxyLegacyText,
-    ProxyLegacyTextStyle, ProxyStyledUnicodeText, ProxyUnicodeText,
+    ProxyLegacyTextStyle, ProxyLwPolyline, ProxyStyledUnicodeText, ProxyUnicodeText,
+    MAX_PROXY_GRAPHICS_BYTES, MAX_PROXY_GRAPHICS_RECORDS, MAX_PROXY_TRANSFORM_DEPTH,
 };
 pub use raster_image::{
     ClipBoundary, ClipMode, ClipType, ImageDefinition, ImageDisplayFlags, ImageDisplayQuality,
@@ -297,30 +298,30 @@ pub trait Entity {
     }
 
     /// Rotate using one of the CAD axis-selection modes.
-    fn rotate_with_axis(&mut self, axis: crate::entities::rotate::RotationAxis, angle: f64) {
+    fn rotate_with_axis(&mut self, axis: RotationAxis, angle: f64) {
         match axis {
-            crate::entities::rotate::RotationAxis::TwoPoint { first, second } => {
+            RotationAxis::TwoPoint { first, second } => {
                 self.rotate_about_line(first, second, angle)
             }
-            crate::entities::rotate::RotationAxis::Entity { origin, direction }
-            | crate::entities::rotate::RotationAxis::Last { origin, direction }
-            | crate::entities::rotate::RotationAxis::View { origin, direction } => {
+            RotationAxis::Entity { origin, direction }
+            | RotationAxis::Last { origin, direction }
+            | RotationAxis::View { origin, direction } => {
                 self.rotate_about_axis(origin, direction, angle)
             }
-            crate::entities::rotate::RotationAxis::XAxis { origin } => {
+            RotationAxis::XAxis { origin } => {
                 self.rotate_about_axis(origin, Vector3::UNIT_X, angle)
             }
-            crate::entities::rotate::RotationAxis::YAxis { origin } => {
+            RotationAxis::YAxis { origin } => {
                 self.rotate_about_axis(origin, Vector3::UNIT_Y, angle)
             }
-            crate::entities::rotate::RotationAxis::ZAxis { origin } => {
+            RotationAxis::ZAxis { origin } => {
                 self.rotate_about_axis(origin, Vector3::UNIT_Z, angle)
             }
         }
     }
 
     /// Apply the 3D CAD rotation axis selector.
-    fn rotate3d(&mut self, axis: crate::entities::rotate::RotationAxis, angle: f64) {
+    fn rotate3d(&mut self, axis: RotationAxis, angle: f64) {
         self.rotate_with_axis(axis, angle);
     }
 
@@ -333,7 +334,7 @@ pub trait Entity {
     /// world XY plane.
     fn rotate_by_points(&mut self, center: Vector3, reference: Vector3, target: Vector3) {
         if let Some(angle) =
-            crate::entities::rotate::angle_from_points(center, Vector3::UNIT_Z, reference, target)
+            rotate::angle_from_points(center, Vector3::UNIT_Z, reference, target)
         {
             self.rotate_about_axis(center, Vector3::UNIT_Z, angle);
         }
@@ -348,7 +349,7 @@ pub trait Entity {
         target: Vector3,
     ) {
         if let Some(angle) =
-            crate::entities::rotate::angle_from_points(center, axis, reference, target)
+            rotate::angle_from_points(center, axis, reference, target)
         {
             self.rotate_about_axis(center, axis, angle);
         }
@@ -518,7 +519,7 @@ pub struct EntityCommon {
     /// Material flags (BB: 00=bylayer, 01=byblock, 10=reserved, 11=handle) — R2007+
     #[cfg_attr(feature = "serde", serde(default))]
     pub material_flags: u8,
-    /// Material handle (only valid when material_flags == 0b11) — R2007+
+    /// Material handle (only valid when material_flags == 0b11) — R2007+; DXF code 347.
     #[cfg_attr(feature = "serde", serde(default))]
     pub material_handle: Option<Handle>,
     /// Shadow flags (RC) — R2007+
@@ -912,6 +913,35 @@ impl EntityType {
     pub fn common_mut(&mut self) -> &mut EntityCommon {
         Entity::common_mut(self)
     }
+
+    /// The proxy-graphics bytes this entity saved, whatever its class.
+    ///
+    /// An ACAD_PROXY_ENTITY keeps them in its proxy data; every other class (native, AEC, registered
+    /// class, unknown) keeps them in the common data (DXF 92 and 310, DWG graphic data). The proxy
+    /// data wins when both are there. Empty data counts as none.
+    pub fn proxy_graphics_bytes(&self) -> Option<Vec<u8>> {
+        if let EntityType::Extended(extended) = self {
+            if let ExtendedEntityData::Proxy(proxy) = &extended.data {
+                let data = proxy.graphics.data();
+                if !data.is_empty() {
+                    return Some(data);
+                }
+            }
+        }
+        self.common()
+            .graphic_data
+            .clone()
+            .filter(|data| !data.is_empty())
+    }
+
+    /// The saved graphics decoded with limits, whatever the entity's class. None when it saved none.
+    pub fn checked_proxy_graphics(
+        &self,
+    ) -> Option<Result<CheckedProxyGraphics, ProxyGraphicError>> {
+        Some(CheckedProxyGraphics::decode_checked(
+            &self.proxy_graphics_bytes()?,
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -936,7 +966,7 @@ mod storage_data_tests {
         edited.preserve_storage_data_from(&source);
 
         let EntityType::Unknown(edited) = edited else {
-            unreachable!()
+            panic!("expected EntityType::Unknown")
         };
         assert_eq!(edited.common.layer, "Edited");
         assert_eq!(edited.common.graphic_data, Some(vec![1, 2, 3]));
@@ -946,7 +976,7 @@ mod storage_data_tests {
 
     #[test]
     fn entity_type_stays_narrow() {
-        let size = std::mem::size_of::<EntityType>();
+        let size = size_of::<EntityType>();
         assert!(size <= 856, "EntityType is {size} bytes");
     }
 }

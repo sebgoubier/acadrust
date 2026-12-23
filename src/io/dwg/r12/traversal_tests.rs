@@ -100,10 +100,10 @@ fn padded_jump_checks_crc_before_padding_and_preserves_unsigned_target() {
     assert_eq!(decoded[0].size, 29);
     let mut corrupted = raw.clone();
     corrupted[8] ^= 1;
-    assert!(decode_positioned_entities(&corrupted, &tables(), 0, "ANSI_1252").is_err());
+    decode_positioned_entities(&corrupted, &tables(), 0, "ANSI_1252").unwrap_err();
     let mut altered_padding = raw;
     altered_padding[10] ^= 1;
-    assert!(decode_positioned_entities(&altered_padding, &tables(), 0, "ANSI_1252").is_ok());
+    decode_positioned_entities(&altered_padding, &tables(), 0, "ANSI_1252").unwrap();
 }
 
 #[test]
@@ -194,6 +194,61 @@ fn block_seqend_accepts_section_tagged_owner_address() {
 }
 
 #[test]
+fn inline_block_polyline_seqend_accepts_untagged_blocks_offset() {
+    // Some R12 writers name an inline BLOCKS-section SEQEND's owner by its
+    // offset in the BLOCKS section, with no 0x40000000 marker.
+    let mut blocks = common(12, 0, &[0; 16]);
+    let owner = blocks.len() as u32;
+    blocks.extend(common(19, 128, &[]));
+    blocks.extend(vertex(6.));
+    blocks.extend(seqend(owner));
+    blocks.extend(common(13, 0, &[]));
+    let (entities, blocks) = assemble(point(1.), blocks, Vec::new()).unwrap();
+    assert_eq!(kinds(&entities), ["POINT"]);
+    assert_eq!(
+        kinds(&blocks),
+        ["BLOCK", "POLYLINE", "VERTEX", "SEQEND", "ENDBLK"]
+    );
+    assert_eq!(blocks[2].number(10, 0.), 6.);
+}
+
+#[test]
+fn inline_block_insert_seqend_accepts_untagged_blocks_offset() {
+    let mut blocks = common(12, 0, &[0; 16]);
+    let owner = blocks.len() as u32;
+    blocks.extend(insert());
+    blocks.extend(attrib());
+    blocks.extend(seqend(owner));
+    blocks.extend(common(13, 0, &[]));
+    let (entities, blocks) = assemble(point(1.), blocks, Vec::new()).unwrap();
+    assert_eq!(kinds(&entities), ["POINT"]);
+    assert_eq!(
+        kinds(&blocks),
+        ["BLOCK", "INSERT", "ATTRIB", "SEQEND", "ENDBLK"]
+    );
+    assert_eq!(blocks[2].string(1), "V");
+}
+
+#[test]
+fn inline_block_seqend_rejects_untagged_offset_of_another_record() {
+    let mut blocks = common(12, 0, &[0; 16]);
+    let owner = blocks.len() as u32;
+    blocks.extend(common(19, 128, &[]));
+    blocks.extend(vertex(6.));
+    // Names the BLOCK record at offset 0, not the POLYLINE that opened the
+    // sequence.
+    blocks.extend(seqend(0));
+    blocks.extend(common(13, 0, &[]));
+    let error = assemble(point(1.), blocks, Vec::new()).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("expected {:#x}", BLOCK_BASE + owner)),
+        "{error}"
+    );
+}
+
+#[test]
 fn deleted_bit_jump_is_still_followed() {
     let target = jump(0, 0).len() as u32;
     let mut marked = jump(target, 0);
@@ -240,10 +295,10 @@ fn malformed_jump_boundaries_and_flags_are_rejected() {
 
 #[test]
 fn jump_cycles_and_duplicate_ownership_are_rejected() {
-    assert!(assemble(jump(0, 0), Vec::new(), Vec::new()).is_err());
+    assemble(jump(0, 0), Vec::new(), Vec::new()).unwrap_err();
     let main = jump(0x8000_0000, 0);
     let extras = jump(0, 0);
-    assert!(assemble(main, Vec::new(), extras).is_err());
+    assemble(main, Vec::new(), extras).unwrap_err();
 
     let mut main = common(19, 128, &[]);
     main.extend(jump(0x8000_0000, 0));
@@ -253,19 +308,19 @@ fn jump_cycles_and_duplicate_ownership_are_rejected() {
     let mut extras = vertex(3.);
     extras.extend(seqend(ENTITY_BASE));
     extras.extend(jump(second, 0));
-    assert!(assemble(main, Vec::new(), extras).is_err());
+    assemble(main, Vec::new(), extras).unwrap_err();
 }
 
 #[test]
 fn orphan_children_missing_seqend_and_wrong_owner_are_rejected() {
     for child in [vertex(3.), attrib(), seqend(ENTITY_BASE)] {
-        assert!(assemble(point(1.), Vec::new(), child).is_err());
+        assemble(point(1.), Vec::new(), child).unwrap_err();
     }
-    assert!(assemble(common(19, 128, &[]), Vec::new(), Vec::new()).is_err());
+    assemble(common(19, 128, &[]), Vec::new(), Vec::new()).unwrap_err();
     let mut main = common(19, 128, &[]);
     main.extend(vertex(3.));
     main.extend(seqend(ENTITY_BASE + 1));
-    assert!(assemble(main, Vec::new(), Vec::new()).is_err());
+    assemble(main, Vec::new(), Vec::new()).unwrap_err();
 }
 
 #[test]

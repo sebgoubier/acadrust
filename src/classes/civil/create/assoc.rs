@@ -152,10 +152,10 @@ fn ensure_network(doc: &mut CadDocument, holder: Handle, owning: Handle) -> Resu
     o.handle = net;
     o.owner = dict;
     o.reactors = vec![dict];
-    o.data = AssociativeData::Network(AssocNetwork {
+    o.data = AssociativeData::Network(Box::new(AssocNetwork {
         action: AssocAction { class_version: 2, owning_network: owning, ..AssocAction::default() },
         ..AssocNetwork::default()
-    });
+    }));
     doc.objects.insert(net, ObjectType::Associative(o));
     match doc.objects.get_mut(&holder) {
         Some(ObjectType::Dictionary(h)) => h.add_entry(NETWORK, dict),
@@ -221,7 +221,7 @@ fn model_space_network(doc: &mut CadDocument) -> Result<Handle, DxfError> {
 /// ```
 ///
 /// (OP01, OP02, OB01, WT41: the records equal the samples' bit for bit.)
-pub(super) fn add_action(doc: &mut CadDocument, body: ActionBody, dependencies: &[Dependency]) -> Result<(), DxfError> {
+pub(super) fn add_action(doc: &mut CadDocument, body: ActionBody<'_>, dependencies: &[Dependency]) -> Result<(), DxfError> {
     let net = model_space_network(doc)?;
     let action = doc.allocate_handle();
     let index = add_to(doc, net, action, true)?;

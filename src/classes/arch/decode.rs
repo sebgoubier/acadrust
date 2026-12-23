@@ -166,7 +166,7 @@ pub(crate) fn open_object(object: &ArchObject) -> crate::error::Result<DwgMerged
 fn read_strings(reader: &DwgMergedReader) -> Vec<String> {
     let mut reader = reader.clone();
     let mut strings = Vec::new();
-    while reader.text_remaining_bits() > 0 && strings.len() < 10_000 {
+    while reader.text_remaining_bits() > 0 {
         let remaining = reader.text_remaining_bits();
         let Some(text) = reader.try_read_variable_text() else {
             break;
@@ -197,7 +197,7 @@ impl ArchEntityData {
 fn read_typed_handles(reader: &DwgMergedReader) -> Vec<(u64, u8)> {
     let mut reader = reader.clone();
     let mut handles = Vec::new();
-    while reader.handle_remaining_bits() >= 8 && handles.len() < 10_000 {
+    while reader.handle_remaining_bits() >= 8 {
         let remaining = reader.handle_remaining_bits();
         let (value, kind) = reader.read_typed_handle();
         if reader.check_error().is_err() || reader.handle_remaining_bits() >= remaining {
@@ -211,7 +211,7 @@ fn read_typed_handles(reader: &DwgMergedReader) -> Vec<(u64, u8)> {
 fn read_handles(reader: &DwgMergedReader) -> Vec<u64> {
     let mut reader = reader.clone();
     let mut handles = Vec::new();
-    while reader.handle_remaining_bits() >= 8 && handles.len() < 10_000 {
+    while reader.handle_remaining_bits() >= 8 {
         let remaining = reader.handle_remaining_bits();
         let value = reader.read_handle();
         if reader.check_error().is_err() || reader.handle_remaining_bits() >= remaining {
@@ -263,7 +263,7 @@ pub(crate) fn read_entity_tag(reader: &mut DwgMergedReader) -> (Option<i16>, Opt
         return (Some(schema), None);
     }
     let flag = reader.read_byte();
-    let _ = reader.read_bit();
+    reader.read_bit();
     let local_box = if flag == 0 {
         let mut points = [Vector3::ZERO; 4];
         for point in &mut points {
@@ -272,7 +272,7 @@ pub(crate) fn read_entity_tag(reader: &mut DwgMergedReader) -> (Option<i16>, Opt
             };
             *point = read;
         }
-        let _ = reader.read_bit();
+        reader.read_bit();
         Some(AecLocalBox {
             corner: points[0],
             edges: [points[1], points[2], points[3]],

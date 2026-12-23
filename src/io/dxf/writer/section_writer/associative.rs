@@ -5,7 +5,7 @@ use crate::types::Handle;
 
 use super::SectionWriter;
 
-impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
+impl<W: DxfStreamWriter> SectionWriter<'_, W> {
     fn write_assoc_header(&mut self, value: &AssociativeObject) -> Result<()> {
         self.writer.write_string(0, &value.dxf_name)?;
         self.writer.write_handle(5, value.handle)?;
@@ -129,8 +129,8 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         Ok(())
     }
 
-    fn write_constraint_data(&mut self, value: &AssocConstraintNodeData) -> Result<()> {
-        match value {
+    fn write_constraint_data(&mut self, data: &AssocConstraintNodeData) -> Result<()> {
+        match data {
             AssocConstraintNodeData::None => {}
             AssocConstraintNodeData::Geometrical {
                 owner_id,
@@ -482,6 +482,11 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         {
             return Ok(());
         }
+        self.write_assoc_parameter_subclass(value)
+    }
+
+    /// The `AcDbAssocParamBasedActionBody` subclass, however empty.
+    fn write_assoc_parameter_subclass(&mut self, value: &AssocParamBasedActionBody) -> Result<()> {
         self.writer
             .write_subclass("AcDbAssocParamBasedActionBody")?;
         self.writer.write_i32(90, value.version)?;
@@ -571,10 +576,17 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
         Ok(())
     }
 
+    /// The action body version, then before R2013 the parameter-based body
+    /// (its subclass always, however empty) and from R2013 the annotation's
+    /// version and dependency.
     fn write_assoc_annotation_base(&mut self, value: &AssocAnnotationBase) -> Result<()> {
         self.write_assoc_action_body(&value.action_body)?;
-        self.writer.write_i16(90, value.version)?;
-        self.writer.write_handle(330, value.dependency)?;
+        if self.dxf_version < crate::types::DxfVersion::AC1027 {
+            return self.write_assoc_parameter_subclass(&value.older_body());
+        }
+        let (version, dependency) = value.later_fields();
+        self.writer.write_i16(90, version)?;
+        self.writer.write_handle(330, dependency)?;
         Ok(())
     }
 
@@ -594,6 +606,7 @@ impl<'a, W: DxfStreamWriter> SectionWriter<'a, W> {
             AssocAnnotationKind::ThreePointAngularDimension => "Assoc3PointAngularDimActionBody",
             AssocAnnotationKind::OrdinateDimension => "AssocOrdinatedDimActionBody",
             AssocAnnotationKind::RotatedDimension => "AssocRotatedDimActionBody",
+            #[expect(clippy::unreachable, reason = "`RestoreEntityState` returns early above")]
             AssocAnnotationKind::RestoreEntityState => unreachable!(),
         };
         self.writer.write_subclass(section)?;

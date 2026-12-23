@@ -61,7 +61,7 @@ fn document() -> (CadDocument, Handle, Handle) {
             },
         }),
     };
-    doc.objects.insert(leaf, ObjectType::ObjectContextData(ctx));
+    doc.objects.insert(leaf, ObjectType::ObjectContextData(Box::new(ctx)));
     (doc, leaf, block)
 }
 
@@ -97,10 +97,10 @@ fn group2_line(text: &str, leaf: Handle) -> usize {
 
 fn block_of(doc: &CadDocument, leaf: Handle) -> Handle {
     match doc.objects.get(&leaf) {
-        Some(ObjectType::ObjectContextData(ObjectContextData {
-            kind: ObjectContextKind::Dim(d),
-            ..
-        })) => d.block,
+        Some(ObjectType::ObjectContextData(ocd)) if matches!(ocd.kind, ObjectContextKind::Dim(_)) => {
+            let ObjectContextKind::Dim(d) = &ocd.kind else { panic!("expected ObjectContextKind::Dim") };
+            d.block
+        }
         other => panic!("context lost: {other:?}"),
     }
 }
@@ -109,7 +109,7 @@ fn block_of(doc: &CadDocument, leaf: Handle) -> Handle {
 fn with_group2(text: &str, leaf: Handle, value: &str) -> String {
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     lines[group2_line(text, leaf)] = value.to_owned();
-    lines.join("\r\n") + "\r\n"
+    format!("{}\r\n", lines.join("\r\n"))
 }
 
 #[test]

@@ -232,7 +232,8 @@ pub struct DimStyle {
 }
 
 impl DimStyle {
-    /// Create a new dimension style
+    /// Create a new dimension style with the values of the imperial
+    /// `Standard` style ACAD starts a drawing with.
     pub fn new(name: impl Into<String>) -> Self {
         DimStyle {
             handle: Handle::NULL,
@@ -245,16 +246,16 @@ impl DimStyle {
             dimclrd: 0,
             dimclrd_true_color: None,
             dimdle: 0.0,
-            dimdli: 3.75,
-            dimgap: 0.625,
+            dimdli: 0.38,
+            dimgap: 0.09,
             dimlwd: -2, // ByBlock
             dimsd1: false,
             dimsd2: false,
             // Extension line
             dimclre: 0,
             dimclre_true_color: None,
-            dimexe: 1.25,
-            dimexo: 0.625,
+            dimexe: 0.18,
+            dimexo: 0.0625,
             dimlwe: -2, // ByBlock
             dimse1: false,
             dimse2: false,
@@ -269,7 +270,7 @@ impl DimStyle {
             dimblk_name: String::new(),
             dimblk1_name: String::new(),
             dimblk2_name: String::new(),
-            dimsah: true,
+            dimsah: false,
             dimcen: 0.09,
             dimtsz: 0.0,
             // Text
@@ -277,10 +278,10 @@ impl DimStyle {
             dimclrt_true_color: None,
             dimtxt: 0.18,
             dimjust: 0,
-            dimtad: 1, // Above
+            dimtad: 0, // Centred on the line
             dimtvp: 0.0,
-            dimtih: false,
-            dimtoh: false,
+            dimtih: true,
+            dimtoh: true,
             dimtix: false,
             dimsoxd: false,
             dimtfill: 0,
@@ -298,10 +299,10 @@ impl DimStyle {
             dimscale: 1.0,
             dimlfac: 1.0,
             dimlunit: 2,
-            dimdec: 2,
+            dimdec: 4,
             dimrnd: 0.0,
             dimdsep: 46, // '.'
-            dimzin: 8,
+            dimzin: 0,
             // Angular
             dimaunit: 0,
             dimadec: 0,
@@ -309,9 +310,9 @@ impl DimStyle {
             // Alternate units
             dimalt: false,
             dimaltf: 25.4,
-            dimaltd: 3,
+            dimaltd: 2,
             dimaltu: 2,
-            dimalttd: 3,
+            dimalttd: 2,
             dimaltrnd: 0.0,
             dimapost: String::new(),
             dimaltz: 0,
@@ -321,17 +322,17 @@ impl DimStyle {
             dimlim: false,
             dimtp: 0.0,
             dimtm: 0.0,
-            dimtdec: 2,
+            dimtdec: 4,
             dimtfac: 1.0,
-            dimtolj: 0,
-            dimtzin: 8,
+            dimtolj: 1,
+            dimtzin: 0,
             // Fit
             dimatfit: 3,
             dimtofl: false,
             dimupt: false,
             dimfit: 0,
             // Formatting
-            dimpost: "<>".to_string(),
+            dimpost: String::new(),
             dimfrac: 0,
             dimarcsym: 0,
             dimjogang: std::f64::consts::FRAC_PI_4,
@@ -345,36 +346,170 @@ impl DimStyle {
         }
     }
 
+    /// This style with a dimension's own overrides applied.
+    ///
+    /// AutoCAD and BricsCAD store what differs on one dimension from its style
+    /// in the dimension's extended data: application `ACAD`, a string
+    /// `DSTYLE`, then a `{ ... }` group of (DIMSTYLE group code, value) pairs.
+    /// Returns `None` when the dimension carries no such group. Codes this
+    /// does not model are skipped.
+    ///
+    /// The handle-valued overrides are applied to the handle fields:
+    /// DIMTXSTY (340) to [`dimtxsty_handle`](Self::dimtxsty_handle), DIMLDRBLK
+    /// (341), DIMBLK (342), DIMBLK1 (343), DIMBLK2 (344), and the linetypes
+    /// DIMLTYPE (345), DIMLTEX1 (346) and DIMLTEX2 (347). The name in
+    /// [`dimtxsty`](Self::dimtxsty) is left as the style has it, since a
+    /// handle takes the drawing to name:
+    /// [`CadDocument::dim_style_in_effect`](crate::CadDocument::dim_style_in_effect)
+    /// applies the overrides and names the text style too.
+    pub fn with_overrides(&self, xdata: &crate::xdata::ExtendedData) -> Option<DimStyle> {
+        use crate::xdata::XDataValue;
+        let record = xdata.get_record("ACAD")?;
+        let start = record
+            .values
+            .iter()
+            .position(|v| matches!(v, XDataValue::String(s) if s.eq_ignore_ascii_case("DSTYLE")))?;
+        let mut values = record.values[start + 1..].iter();
+        if !matches!(values.next(), Some(XDataValue::ControlString(s)) if s == "{") {
+            return None;
+        }
+        let mut style = self.clone();
+        while let Some(code) = values.next() {
+            let code = match code {
+                XDataValue::ControlString(s) if s == "}" => break,
+                XDataValue::Integer16(c) => *c,
+                _ => continue,
+            };
+            let Some(value) = values.next() else { break };
+            let real = match value {
+                XDataValue::Real(v) | XDataValue::Distance(v) | XDataValue::ScaleFactor(v) => {
+                    Some(*v)
+                }
+                _ => None,
+            };
+            let int = match value {
+                XDataValue::Integer16(v) => Some(*v),
+                XDataValue::Integer32(v) => i16::try_from(*v).ok(),
+                _ => None,
+            };
+            match value {
+                XDataValue::String(text) => {
+                    match code {
+                        3 => style.dimpost = text.clone(),
+                        4 => style.dimapost = text.clone(),
+                        _ => {}
+                    }
+                    continue;
+                }
+                XDataValue::Handle(handle) => {
+                    match code {
+                        340 => style.dimtxsty_handle = *handle,
+                        341 => style.dimldrblk = *handle,
+                        342 => style.dimblk = *handle,
+                        343 => style.dimblk1 = *handle,
+                        344 => style.dimblk2 = *handle,
+                        345 => style.dimltex_handle = *handle,
+                        346 => style.dimltex1_handle = *handle,
+                        347 => style.dimltex2_handle = *handle,
+                        _ => {}
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            match (code, real, int) {
+                (40, Some(v), _) => style.dimscale = v,
+                (41, Some(v), _) => style.dimasz = v,
+                (42, Some(v), _) => style.dimexo = v,
+                (43, Some(v), _) => style.dimdli = v,
+                (44, Some(v), _) => style.dimexe = v,
+                (45, Some(v), _) => style.dimrnd = v,
+                (46, Some(v), _) => style.dimdle = v,
+                (47, Some(v), _) => style.dimtp = v,
+                (48, Some(v), _) => style.dimtm = v,
+                (49, Some(v), _) => style.dimfxl = v,
+                (50, Some(v), _) => style.dimjogang = v,
+                (140, Some(v), _) => style.dimtxt = v,
+                (141, Some(v), _) => style.dimcen = v,
+                (142, Some(v), _) => style.dimtsz = v,
+                (143, Some(v), _) => style.dimaltf = v,
+                (144, Some(v), _) => style.dimlfac = v,
+                (145, Some(v), _) => style.dimtvp = v,
+                (146, Some(v), _) => style.dimtfac = v,
+                (147, Some(v), _) => style.dimgap = v,
+                (148, Some(v), _) => style.dimaltrnd = v,
+                (69, _, Some(v)) => style.dimtfill = v,
+                (70, _, Some(v)) => {
+                    style.dimtfillclr = v;
+                    style.dimtfillclr_true_color = None;
+                }
+                (71, _, Some(v)) => style.dimtol = v != 0,
+                (72, _, Some(v)) => style.dimlim = v != 0,
+                (73, _, Some(v)) => style.dimtih = v != 0,
+                (74, _, Some(v)) => style.dimtoh = v != 0,
+                (75, _, Some(v)) => style.dimse1 = v != 0,
+                (76, _, Some(v)) => style.dimse2 = v != 0,
+                (77, _, Some(v)) => style.dimtad = v,
+                (78, _, Some(v)) => style.dimzin = v,
+                (79, _, Some(v)) => style.dimazin = v,
+                (90, _, Some(v)) => style.dimarcsym = v,
+                (170, _, Some(v)) => style.dimalt = v != 0,
+                (171, _, Some(v)) => style.dimaltd = v,
+                (172, _, Some(v)) => style.dimtofl = v != 0,
+                (173, _, Some(v)) => style.dimsah = v != 0,
+                (174, _, Some(v)) => style.dimtix = v != 0,
+                (175, _, Some(v)) => style.dimsoxd = v != 0,
+                (176, _, Some(v)) => {
+                    style.dimclrd = v;
+                    style.dimclrd_true_color = None;
+                }
+                (177, _, Some(v)) => {
+                    style.dimclre = v;
+                    style.dimclre_true_color = None;
+                }
+                (178, _, Some(v)) => {
+                    style.dimclrt = v;
+                    style.dimclrt_true_color = None;
+                }
+                (179, _, Some(v)) => style.dimadec = v,
+                (271, _, Some(v)) => style.dimdec = v,
+                (272, _, Some(v)) => style.dimtdec = v,
+                (273, _, Some(v)) => style.dimaltu = v,
+                (274, _, Some(v)) => style.dimalttd = v,
+                (275, _, Some(v)) => style.dimaunit = v,
+                (276, _, Some(v)) => style.dimfrac = v,
+                (277, _, Some(v)) => style.dimlunit = v,
+                (278, _, Some(v)) => style.dimdsep = v,
+                (279, _, Some(v)) => style.dimtmove = v,
+                (280, _, Some(v)) => style.dimjust = v,
+                (281, _, Some(v)) => style.dimsd1 = v != 0,
+                (282, _, Some(v)) => style.dimsd2 = v != 0,
+                (283, _, Some(v)) => style.dimtolj = v,
+                (284, _, Some(v)) => style.dimtzin = v,
+                (285, _, Some(v)) => style.dimaltz = v,
+                (286, _, Some(v)) => style.dimalttz = v,
+                (287, _, Some(v)) => style.dimfit = v,
+                (288, _, Some(v)) => style.dimupt = v != 0,
+                (289, _, Some(v)) => style.dimatfit = v,
+                (290, _, Some(v)) => style.dimfxlon = v != 0,
+                (295, _, Some(v)) => style.dimtxtdirection = v != 0,
+                (371, _, Some(v)) => style.dimlwd = v,
+                (372, _, Some(v)) => style.dimlwe = v,
+                _ => {}
+            }
+        }
+        Some(style)
+    }
+
     /// Create the standard dimension style
     pub fn standard() -> Self {
         Self::new("Standard")
     }
 
-    /// The built-in values used for DIMSTYLE groups that a DXF leaves out.
-    ///
-    /// Writers may omit groups equal to the format's imperial defaults, so a
-    /// reader must start from those, not from the metric values [`Self::new`]
-    /// uses for freshly created styles. The differences affect zero
-    /// suppression, text orientation, precision, placement and line offsets.
+    /// The built-in values used for DIMSTYLE groups that a DXF leaves out:
+    /// the format's imperial defaults, which [`Self::new`] uses too.
     pub fn dxf_defaults(name: impl Into<String>) -> Self {
-        DimStyle {
-            dimdli: 0.38,
-            dimgap: 0.09,
-            dimexe: 0.18,
-            dimexo: 0.0625,
-            dimsah: false,
-            dimtad: 0,
-            dimtih: true,
-            dimtoh: true,
-            dimdec: 4,
-            dimtdec: 4,
-            dimzin: 0,
-            dimtzin: 0,
-            dimaltd: 2,
-            dimalttd: 2,
-            dimtolj: 1,
-            ..Self::new(name)
-        }
+        Self::new(name)
     }
 }
 

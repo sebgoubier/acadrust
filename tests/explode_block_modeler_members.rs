@@ -102,7 +102,7 @@ fn a_body_in_a_block_stays_a_body() {
     assert_eq!(kinds(&parts), ["BODY"]);
     match &parts[0] {
         EntityType::Body(body) => assert_placed(body.acis_data.geometry_centre()),
-        _ => unreachable!(),
+        _ => panic!("the member explodes to a body"),
     }
 }
 
@@ -125,7 +125,7 @@ fn an_exploded_surface_does_not_name_its_member_history() {
     assert_eq!(kinds(&parts), ["SURFACE"]);
     match &parts[0] {
         EntityType::Surface(surface) => assert_eq!(surface.history_handle, None),
-        _ => unreachable!(),
+        _ => panic!("the member explodes to a surface"),
     }
 }
 
@@ -205,13 +205,13 @@ fn erasing_an_exploded_solid_history_keeps_the_block_definition_history() {
     let mut document = CadDocument::new();
     let block = add_block(&mut document, "BOX");
     let member = add_member(&mut document, block, EntityType::Solid3D(binary_box()));
-    let step = SolidHistoryOperation::Box(SolidHistoryBox {
+    let step = SolidHistoryOperation::Box(Box::new(SolidHistoryBox {
         base: SolidHistoryNodeBase::new(1),
         length: 10.0,
         width: 10.0,
         height: 10.0,
         ..SolidHistoryBox::default()
-    });
+    }));
     let history = document.create_solid_history(member, step).unwrap();
 
     let parts = explode_in_model_space(&mut document, reference("BOX"));

@@ -145,6 +145,7 @@ pub(super) fn visit(d: &CadDocument, u: &mut HandleUsage) -> Result<()> {
         current_entity_color: _,
         current_line_weight: _,
         current_plotstyle_type: _,
+        current_plotstyle_handle: _,
         end_caps: _,
         join_style: _,
         lineweight_display: _,
@@ -240,6 +241,8 @@ pub(super) fn visit(d: &CadDocument, u: &mut HandleUsage) -> Result<()> {
         paper_ucs_ortho_ref: _,
         paper_ucs_ortho_view: _,
         paper_ucs_base: _,
+        model_space_ucs_handle: _,
+        paper_space_ucs_handle: _,
         handle_seed: _,
         current_layer_handle: _,
         current_text_style_handle: _,
@@ -300,6 +303,7 @@ pub(super) fn visit(d: &CadDocument, u: &mut HandleUsage) -> Result<()> {
         hyperlink_base: _,
         stylesheet: _,
         measurement: _,
+        template_description: _,
         proxy_graphics: _,
         tree_depth: _,
         multiline_style: _,
@@ -312,12 +316,15 @@ pub(super) fn visit(d: &CadDocument, u: &mut HandleUsage) -> Result<()> {
     } = h;
     u.protect(h.ucs_ortho_ref);
     u.protect(h.paper_ucs_ortho_ref);
+    u.protect(h.model_space_ucs_handle);
+    u.protect(h.paper_space_ucs_handle);
     u.protect(h.current_layer_handle);
     u.protect(h.current_text_style_handle);
     u.protect(h.current_linetype_handle);
     u.protect(h.current_dimstyle_handle);
     u.protect(h.current_multiline_style_handle);
     u.protect(h.current_material_handle);
+    u.protect(h.current_plotstyle_handle);
     u.protect(h.dim_text_style_handle);
     u.protect(h.dim_linetype_handle);
     u.protect(h.dim_linetype1_handle);
@@ -880,8 +887,8 @@ const _: fn(&super::super::LegacyHeaderState) = |v| {
         user_unit_names: _,
     } = v;
 };
-const _: fn(&crate::tables::block_record::BlockFlags) = |v| {
-    let crate::tables::block_record::BlockFlags {
+const _: fn(&block_record::BlockFlags) = |v| {
+    let block_record::BlockFlags {
         anonymous: _,
         has_attributes: _,
         is_xref: _,

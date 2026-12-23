@@ -129,7 +129,7 @@ pub(crate) fn architecture_omissions(document: &CadDocument) -> Vec<DxfOmission>
             reason: "no DXF body and no proxy graphics".to_string(),
         });
     }
-    for object in document.objects.values() {
+    for (_, object) in crate::document::in_key_order(&document.objects) {
         let ObjectType::Arch(object) = object else {
             continue;
         };
@@ -175,6 +175,9 @@ pub struct DxfWriter<'a> {
     pub binary: bool,
     /// Explicit target version; `None` writes the document's own version.
     version: Option<crate::types::DxfVersion>,
+    /// Decimal places of the real values of an ASCII file; `None` writes
+    /// as many as round-trip.
+    precision: Option<u8>,
 }
 
 impl<'a> DxfWriter<'a> {
@@ -184,6 +187,7 @@ impl<'a> DxfWriter<'a> {
             document,
             binary: false,
             version: None,
+            precision: None,
         }
     }
 
@@ -193,6 +197,7 @@ impl<'a> DxfWriter<'a> {
             document,
             binary: true,
             version: None,
+            precision: None,
         }
     }
 
@@ -200,11 +205,19 @@ impl<'a> DxfWriter<'a> {
     ///
     /// Requesting [`DxfVersion::AC1009`](crate::types::DxfVersion::AC1009)
     /// produces a genuine R12 file (no handles, no CLASSES/OBJECTS sections,
-    /// newer entities converted to R12 entities; ASCII only). A document that
+    /// newer entities converted to R12 entities). A document that
     /// merely *carries* `AC1009` without this call keeps being written as R13,
     /// because the R13 structure preserves everything the document holds.
     pub fn with_version(mut self, version: crate::types::DxfVersion) -> Self {
         self.version = Some(version);
+        self
+    }
+
+    /// Write the real values of an ASCII file rounded to `places` decimal
+    /// places (0 to 16), the accuracy a DXF save asks for. A binary file
+    /// keeps every value exactly.
+    pub fn with_precision(mut self, places: u8) -> Self {
+        self.precision = Some(places.min(16));
         self
     }
 
@@ -233,7 +246,7 @@ impl<'a> DxfWriter<'a> {
             .objects
             .iter()
             .filter_map(|(handle, object)| match object {
-                crate::objects::ObjectType::ProxyObject(proxy)
+                ObjectType::ProxyObject(proxy)
                     if proxy.from_dxf
                         && proxy.dxf_data.is_empty()
                         && super::proxy_dxf_filer::decode_proxy_dxf_data(
@@ -269,8 +282,8 @@ impl<'a> DxfWriter<'a> {
         if self.version == Some(crate::types::DxfVersion::AC1009) {
             return self.write_r12(writer);
         }
-        for (handle, object) in &self.document.objects {
-            if let crate::objects::ObjectType::Unknown {
+        for (handle, object) in crate::document::in_key_order(&self.document.objects) {
+            if let ObjectType::Unknown {
                 type_name,
                 raw_dxf_codes: None,
                 ..
@@ -304,8 +317,13 @@ impl<'a> DxfWriter<'a> {
             stream_writer.flush()?;
         } else {
             let mut stream_writer = DxfTextWriter::new(writer);
+            if let Some(places) = self.precision {
+                stream_writer.set_precision(places);
+            }
             if let Some(encoding) = encoding {
                 stream_writer.set_encoding(encoding);
+            } else if output_version < crate::types::DxfVersion::AC1021 {
+                stream_writer.set_legacy_utf8();
             }
             self.write_dxf(&mut stream_writer, output_version)?;
             stream_writer.flush()?;
@@ -328,7 +346,7 @@ impl<'a> DxfWriter<'a> {
                 }
             }
         }
-        for object in self.document.objects.values() {
+        for (_, object) in crate::document::in_key_order(&self.document.objects) {
             if let ObjectType::Arch(object) = object {
                 return Err(crate::error::DxfError::NotImplemented(format!(
                     "Cannot export Arch object {} at handle {} to DXF: {reason}; save as the source DWG version to preserve its payload",
@@ -360,6 +378,7 @@ impl<'a> DxfWriter<'a> {
         // entities before either writer snapshots handles, otherwise an
         // ACAD_TABLE can emit a null/nonexistent block-record pointer.
         crate::io::dwg::dwg_writer::prepare_database_references(&mut prepared);
+        crate::io::dwg::dwg_writer::prepare_xdata_apps(&mut prepared);
         // An in-place table rename leaves the entry keyed under its old name,
         // so entity layer/linetype lookups miss and reference a name the
         // written table no longer defines (issue #80).
@@ -441,6 +460,7 @@ impl<'a> DxfWriter<'a> {
         section_writer.write_entities(document)?;
         section_writer.write_objects(document)?;
         section_writer.write_acdsdata()?;
+        section_writer.write_thumbnail(document)?;
 
         // Write EOF
         writer.write_string(0, "EOF")?;
@@ -459,17 +479,25 @@ impl<'a> DxfWriter<'a> {
 
     /// Genuine R12 output (see [`DxfWriter::with_version`]).
     fn write_r12<W: Write>(&self, writer: W) -> Result<()> {
+        let encoding =
+            crate::io::dxf::code_page::encoding_from_code_page(&self.document.header.code_page);
         if self.binary {
-            // R12 binary DXF uses one-byte group codes, which the binary writer does not emit
-            return Err(crate::error::DxfError::UnsupportedVersion(
-                "binary DXF R12 (AC1009); write R12 as ASCII DXF".into(),
-            ));
+            let mut stream_writer = DxfBinaryWriter::new(writer)?;
+            stream_writer.set_short_codes();
+            if let Some(encoding) = encoding {
+                stream_writer.set_encoding(encoding);
+            }
+            r12::write_r12(&mut stream_writer, self.document)?;
+            return stream_writer.flush();
         }
         let mut stream_writer = DxfTextWriter::new(writer);
-        if let Some(encoding) =
-            crate::io::dxf::code_page::encoding_from_code_page(&self.document.header.code_page)
-        {
+        if let Some(places) = self.precision {
+            stream_writer.set_precision(places);
+        }
+        if let Some(encoding) = encoding {
             stream_writer.set_encoding(encoding);
+        } else {
+            stream_writer.set_legacy_utf8();
         }
         r12::write_r12(&mut stream_writer, self.document)?;
         stream_writer.flush()?;
@@ -483,8 +511,6 @@ impl<'a> DxfWriter<'a> {
 }
 
 fn count_extra_handles(document: &CadDocument, version: crate::types::DxfVersion) -> u64 {
-    use crate::objects::ObjectType;
-
     let mut count = 0u64;
 
     for entity in document.entities() {
@@ -501,8 +527,11 @@ fn count_extra_handles(document: &CadDocument, version: crate::types::DxfVersion
                 {
                     continue;
                 }
-                // Vertices + SEQEND all use allocate_handle()
-                count += polyline.vertices.len() as u64 + 1;
+                // Kept VERTEX/SEQEND handles are reused; only missing ones are allocated
+                count += polyline.vertices.iter().filter(|v| v.handle.is_null()).count() as u64;
+                if polyline.seqend_handle.is_none_or(|h| h.is_null()) {
+                    count += 1;
+                }
             }
             EntityType::Polyline3D(polyline) => {
                 for vertex in &polyline.vertices {
@@ -553,6 +582,7 @@ fn count_extra_handles(document: &CadDocument, version: crate::types::DxfVersion
     }
 
     // Count SortEntitiesTable sort entries (allocate_handle used for each)
+    #[expect(clippy::iter_over_hash_type, reason = "a sum")]
     for obj in document.objects.values() {
         if let ObjectType::SortEntitiesTable(table) = obj {
             count += table.len() as u64;
@@ -587,6 +617,7 @@ fn compute_max_handle(document: &CadDocument) -> u64 {
             }
         }
     }
+    #[expect(clippy::iter_over_hash_type, reason = "takes a maximum")]
     for (handle, _) in &document.objects {
         let h = handle.value();
         if h >= max {

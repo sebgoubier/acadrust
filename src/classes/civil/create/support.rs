@@ -58,16 +58,29 @@ const CLASSES: &[Class] = &[
     Class { dxf: "AECC_PARCEL_STYLE", cpp: "AeccDbParcelStyle", module: "AeccLand130", proxy_flags: 0x81, entity: false },
     Class { dxf: "AECC_FEATURELINE_STYLE", cpp: "AeccDbFeatureLineStyle", module: "AeccLand130", proxy_flags: 0x81, entity: false },
     Class { dxf: "AECC_FEATURE_LINE", cpp: "AeccDbFeatureLine", module: "AeccLand130", proxy_flags: 0x37d, entity: true },
+    Class { dxf: "AECC_AUTO_CORRIDOR_FEATURE_LINE", cpp: "AeccDbAutoCorridorFeatureLine", module: "AeccLand130", proxy_flags: 0x37d, entity: true },
+    Class { dxf: "AECC_GENERAL_SEGMENT_LABEL", cpp: "AeccDbGeneralLabel", module: "AeccLand130|Product Desc: Autodesk Civil 3D |Company: Autodesk,Inc. |WEB Address: www.autodesk.com", proxy_flags: 0x37d, entity: true },
+    Class { dxf: "AECC_SURFACE_SLOPE_LABEL", cpp: "AeccDbSurfaceSlopeLabel", module: "AeccLand130|Product Desc: Autodesk Civil 3D |Company: Autodesk,Inc. |WEB Address: www.autodesk.com", proxy_flags: 0x37d, entity: true },
+    Class { dxf: "AECC_SURFACE_ELEVATION_LABEL", cpp: "AeccDbSurfaceElevLabel", module: "AeccLand130|Product Desc: Autodesk Civil 3D |Company: Autodesk,Inc. |WEB Address: www.autodesk.com", proxy_flags: 0x37d, entity: true },
     Class { dxf: "AECC_PARCEL", cpp: "AeccDbFace", module: "AeccLand130", proxy_flags: 0x37d, entity: true },
     Class { dxf: "AECC_SVFIGURE_STYLE", cpp: "AeccDbSvFigureStyle", module: "AeccSurvey130", proxy_flags: 0x81, entity: false },
     Class { dxf: "AECC_SVFIGURE", cpp: "AeccDbSvFigure", module: "AeccSurvey130", proxy_flags: 0x37d, entity: true },
     Class { dxf: "AECC_PARCEL_SEGMENT", cpp: "AeccDbLotLine", module: "AeccLand130", proxy_flags: 0x37d, entity: true },
+    Class { dxf: "AECC_PARCEL_SEGMENT_TABLE", cpp: "AeccDbParcelSegmentTable", module: "AeccLand130", proxy_flags: 0x37d, entity: true },
+    Class { dxf: "AECC_PARCEL_SEGMENT_LABEL", cpp: "AeccDbParcelSegmentLabel", module: "AeccLand130", proxy_flags: 0x37d, entity: true },
+    Class { dxf: "AECC_PARCEL_FACE_LABEL", cpp: "AeccDbParcelFaceLabel", module: "AeccLand130|Product Desc: Autodesk Civil 3D |Company: Autodesk,Inc. |WEB Address: www.autodesk.com", proxy_flags: 0x37d, entity: true },
     Class { dxf: "AECC_SURFACE_STYLE", cpp: "AeccDbSurfaceStyle", module: "AeccLand130", proxy_flags: 0x81, entity: false },
     Class { dxf: "AECC_TIN_SURFACE", cpp: "AeccDbSurfaceTin", module: "AeccLand130", proxy_flags: 0x37d, entity: true },
+    Class { dxf: "AECC_GRID_SURFACE", cpp: "AeccDbSurfaceGrid", module: "AeccLand130", proxy_flags: 0x37d, entity: true },
     Class { dxf: "AECC_ALIGNMENT", cpp: "AeccDbAlignment", module: "AeccLand130", proxy_flags: 0x37d, entity: true },
     Class { dxf: "AECC_NETWORK", cpp: "AeccDbNetwork", module: "AeccNetwork130", proxy_flags: 0x37d, entity: true },
     Class { dxf: "AECC_STRUCTURE", cpp: "AeccDbStructure", module: "AeccNetwork130", proxy_flags: 0x37d, entity: true },
     Class { dxf: "AECC_PIPE", cpp: "AeccDbPipe", module: "AeccNetwork130", proxy_flags: 0x37d, entity: true },
+    Class { dxf: "AECC_PIPE_LABEL", cpp: "AeccDbPipeLabel", module: "AeccNetwork130", proxy_flags: 0x37d, entity: true },
+    Class { dxf: "AECC_STRUCTURE_LABEL", cpp: "AeccDbStructureLabel", module: "AeccNetwork130", proxy_flags: 0x37d, entity: true },
+    Class { dxf: "AECC_PIPE_PROFILE_LABEL", cpp: "AeccDbPipeProfileLabel", module: "AeccNetwork130", proxy_flags: 0x37d, entity: true },
+    Class { dxf: "AECC_SPANNING_PIPE_LABEL", cpp: "AeccDbSpanningPipeLabel", module: "AeccNetwork130", proxy_flags: 0x37d, entity: true },
+    Class { dxf: "AECC_STRUCTURE_PROFILE_LABEL", cpp: "AeccDbStructureProfileLabel", module: "AeccNetwork130", proxy_flags: 0x37d, entity: true },
     Class { dxf: "AECC_NETWORK_PART_CONNECTOR", cpp: "AeccDbNetworkPartConnector", module: "AeccNetwork130", proxy_flags: 0x81, entity: true },
     Class { dxf: "AECC_NETWORK_PART_DEF", cpp: "AeccDbNetworkPartDef", module: "AeccNetwork130", proxy_flags: 0x81, entity: false },
     Class { dxf: "AECC_PIPE_STYLE", cpp: "AeccDbPipeStyle", module: "AeccNetwork130", proxy_flags: 0x81, entity: false },
@@ -104,6 +117,12 @@ const CLASSES: &[Class] = &[
     Class { dxf: "AECC_ALIGNMENT_STATION_LABEL_GROUP", cpp: "AeccDbAlignmentStationLabeling", module: "AeccLand130", proxy_flags: 0x37d, entity: true },
     Class { dxf: "AECC_ALIGNMENT_MINOR_STATION_LABEL_GROUP", cpp: "AeccDbAlignmentMinorStationLabeling", module: "AeccLand130", proxy_flags: 0x37d, entity: true },
     Class { dxf: "AECC_ALIGNMENT_GEOMPOINT_LABEL_GROUP", cpp: "AeccDbAlignmentGeomPointLabeling", module: "AeccLand130", proxy_flags: 0x37d, entity: true },
+    Class { dxf: "AECC_ALIGNMENT_TANGENT_LABEL", cpp: "AeccDbAlignmentTangentLabel", module: "AeccLand130", proxy_flags: 0x37d, entity: true },
+    Class { dxf: "AECC_ALIGNMENT_CURVE_LABEL", cpp: "AeccDbAlignmentCurveLabel", module: "AeccLand130", proxy_flags: 0x37d, entity: true },
+    Class { dxf: "AECC_ALIGNMENT_SPIRAL_LABEL", cpp: "AeccDbAlignmentSpiralLabel", module: "AeccLand130", proxy_flags: 0x37d, entity: true },
+    Class { dxf: "AECC_ALIGNMENT_PI_LABEL", cpp: "AeccDbAlignmentPILabel", module: "AeccLand130", proxy_flags: 0x37d, entity: true },
+    Class { dxf: "AECC_ALIGNMENT_INDEXED_PI_LABEL", cpp: "AeccDbAlignmentIndexedPILabel", module: "AeccLand130", proxy_flags: 0x37d, entity: true },
+    Class { dxf: "AECC_STATION_OFFSET_LABEL", cpp: "AeccDbStaOffsetLabel", module: "AeccLand130", proxy_flags: 0x37d, entity: true },
     Class { dxf: "AECC_ASSEMBLY", cpp: "AeccDbAssembly", module: "AeccRoadway130", proxy_flags: 0x37d, entity: true },
     Class { dxf: "AECC_SUBASSEMBLY", cpp: "AeccDbSubassembly", module: "AeccRoadway130", proxy_flags: 0x37d, entity: true },
     Class { dxf: "AECC_SUBASSEMBLY_STYLE", cpp: "AeccDbSubAssemblyStyle", module: "AeccRoadway130", proxy_flags: 0x81, entity: false },
@@ -120,6 +139,8 @@ const CLASSES: &[Class] = &[
     Class { dxf: "AECC_SAMPLE_LINE", cpp: "AeccDbSampleLine", module: "AeccLand130", proxy_flags: 0x37d, entity: true },
     Class { dxf: "AECC_SECTION", cpp: "AeccDbSection", module: "AeccLand130", proxy_flags: 0x37d, entity: true },
     Class { dxf: "AECC_GRAPH_SECTION_VIEW", cpp: "AeccDbGraphCrossSection", module: "AeccLand130", proxy_flags: 0x37d, entity: true },
+    Class { dxf: "AECC_OFFSET_ELEVATION_LABEL", cpp: "AeccDbOffsetElevLabel", module: "AeccLand130|Product Desc: Autodesk Civil 3D |Company: Autodesk,Inc. |WEB Address: www.autodesk.com", proxy_flags: 0x37d, entity: true },
+    Class { dxf: "AECC_SECTION_VIEW_DEPTH_LABEL", cpp: "AeccDbSectionViewDepthLabel", module: "AeccLand130|Product Desc: Autodesk Civil 3D |Company: Autodesk,Inc. |WEB Address: www.autodesk.com", proxy_flags: 0x37d, entity: true },
     Class { dxf: "AECC_INTERSECTION", cpp: "AeccDbIntersection", module: "AeccRoadway130", proxy_flags: 0x37d, entity: true },
     Class { dxf: "AECC_SECTION_STYLE", cpp: "AeccDbSectionStyle", module: "AeccLand130", proxy_flags: 0x81, entity: false },
     Class { dxf: "AECC_SAMPLE_LINE_GROUP_STYLE", cpp: "AeccDbSampleLineGroupStyle", module: "AeccLand130", proxy_flags: 0x81, entity: false },
@@ -128,6 +149,11 @@ const CLASSES: &[Class] = &[
     Class { dxf: "AECC_SECTION_VIEW_STYLE", cpp: "AeccDbGraphStyleCrossSection", module: "AeccLand130", proxy_flags: 0x81, entity: false },
     Class { dxf: "AECC_SECTION_VIEW_BAND_STYLE_SET", cpp: "AeccDbGraphSectionBandStyleSet", module: "AeccLand130", proxy_flags: 0x81, entity: false },
     Class { dxf: "AECC_SECTIONDATABAND_LABELGROUP", cpp: "AeccDbSectionDataBandLabeling", module: "AeccLand130", proxy_flags: 0x37d, entity: true },
+    Class { dxf: "AECC_SECTION_GRADEBREAK_LABEL_GROUP", cpp: "AeccDbSectionGradeBreakLabeling", module: "AeccLand130", proxy_flags: 0x37d, entity: true },
+    Class { dxf: "AECC_SECTION_OFFSET_LABEL_GROUP", cpp: "AeccDbSectionOffsetLabeling", module: "AeccLand130", proxy_flags: 0x37d, entity: true },
+    Class { dxf: "AECC_SECTION_MINOR_OFFSET_LABEL_GROUP", cpp: "AeccDbSectionMinorOffsetLabeling", module: "AeccLand130", proxy_flags: 0x37d, entity: true },
+    Class { dxf: "AECC_SECTION_SEGMENT_LABEL_GROUP", cpp: "AeccDbSectionSegmentLabeling", module: "AeccLand130", proxy_flags: 0x37d, entity: true },
+    Class { dxf: "AECC_SECTION_CORRIDOR_POINT_LABEL_GROUP", cpp: "AeccDbSectionCorridorPointLabeling", module: "AeccRoadway130", proxy_flags: 0x37d, entity: true },
     Class { dxf: "AECC_INTERSECTION_STYLE", cpp: "AeccDbIntersectionStyle", module: "AeccRoadway130", proxy_flags: 0x81, entity: false },
     Class { dxf: "AECC_ROADWAYMARKER_STYLE", cpp: "AeccDbRoadwayMarkerStyle", module: "AeccLand130", proxy_flags: 0x81, entity: false },
     Class { dxf: "AECC_LABEL_NODE", cpp: "AeccDbLabelNode", module: "AeccLand130", proxy_flags: 0x81, entity: false },
@@ -168,6 +194,7 @@ const CLASSES: &[Class] = &[
     Class { dxf: "AECC_UNDERGROUNDSTORAGE", cpp: "AeccDbUndergroundStorage", module: "AeccStormWaterControl130|Product Desc: Autodesk Civil 3D |Company: Autodesk,Inc. |WEB Address: www.autodesk.com", proxy_flags: 0x37d, entity: true },
     Class { dxf: "AECC_CHANNEL", cpp: "AeccDbChannel", module: "AeccDrainageChannel130|Product Desc: Autodesk Civil 3D |Company: Autodesk,Inc. |WEB Address: www.autodesk.com", proxy_flags: 0x37d, entity: true },
     Class { dxf: "AECC_GRADING_GROUP", cpp: "AeccDbGradingGroup", module: "AeccLand130", proxy_flags: 0x81, entity: false },
+    Class { dxf: "AECC_GRADING_CRITERIA_SET", cpp: "AeccDbGradingCriteriaSet", module: "AeccLand130|Product Desc: Autodesk Civil 3D |Company: Autodesk,Inc. |WEB Address: www.autodesk.com", proxy_flags: 0x81, entity: false },
     Class { dxf: "AECC_GRADING", cpp: "AeccDbGrading", module: "AeccLand130|Product Desc: Autodesk Civil 3D |Company: Autodesk,Inc. |WEB Address: www.autodesk.com", proxy_flags: 0x37d, entity: true },
     // The stormwater model context's classes, recorded from the application's
     // own class table (see the context readers in `stormwater.rs`).
@@ -175,6 +202,16 @@ const CLASSES: &[Class] = &[
     Class { dxf: "AECC_ENTITY_COMPONENT_VERSIONS", cpp: "AeccDbEntityComponentVersions", module: "AECCDRAINAGEDESIGNBASE130|Product Desc: Autodesk Civil 3D |Company: Autodesk,Inc. |WEB Address: www.autodesk.com", proxy_flags: 0x400, entity: false },
     Class { dxf: "AECC_SCHEMA_BASED_OBJECT", cpp: "AeccDbSchemaBasedObject", module: "AECCDRAINAGEDESIGNBASE130|Product Desc: Autodesk Civil 3D |Company: Autodesk,Inc. |WEB Address: www.autodesk.com", proxy_flags: 0x400, entity: false },
     Class { dxf: "AECC_DRAINAGE_CONNECTOR", cpp: "AeccDbDrainageConnector", module: "AeccvBase130|Product Desc: Autodesk Civil 3D |Company: Autodesk,Inc. |WEB Address: www.autodesk.com", proxy_flags: 0x400, entity: false },
+    // The pond style family, recorded from the application's own class
+    // table (the style's maintenance version is 26 as well — see
+    // `class_maintenance`).
+    Class { dxf: "AECC_POND_STYLE", cpp: "AeccDbPondStyle", module: "AeccStormWaterControl130|Product Desc: Autodesk Civil 3D |Company: Autodesk,Inc. |WEB Address: www.autodesk.com", proxy_flags: 0x400, entity: false },
+    Class { dxf: "AECC_DISP_REP_POND", cpp: "AeccDbDispRepPond", module: "AeccStormWaterControl130|Product Desc: Autodesk Civil 3D |Company: Autodesk,Inc. |WEB Address: www.autodesk.com", proxy_flags: 0x0, entity: false },
+    // The catchment family, recorded from the application's own class
+    // table (the user-added catchment round; all three entity classes).
+    Class { dxf: "AECC_CATCHMENT", cpp: "AeccDbCatchmentArea", module: "AeccHydrology130|Product Desc: Autodesk Civil 3D |Company: Autodesk,Inc. |WEB Address: www.autodesk.com", proxy_flags: 0x37d, entity: true },
+    Class { dxf: "AECC_CATCHMENTAREA_LABEL", cpp: "AeccDbCatchmentAreaLabel", module: "AeccHydrology130|Product Desc: Autodesk Civil 3D |Company: Autodesk,Inc. |WEB Address: www.autodesk.com", proxy_flags: 0x37d, entity: true },
+    Class { dxf: "AECC_FLOWPATH_LABEL", cpp: "AeccDbFlowSegmentLabel", module: "AeccHydrology130|Product Desc: Autodesk Civil 3D |Company: Autodesk,Inc. |WEB Address: www.autodesk.com", proxy_flags: 0x37d, entity: true },
 ];
 
 /// The class entry's DWG schema version: the stormwater control classes
@@ -191,10 +228,23 @@ fn class_dwg_version(dxf: &str) -> i32 {
             | "AECC_ENTITY_COMPONENT_VERSIONS"
             | "AECC_SCHEMA_BASED_OBJECT"
             | "AECC_DRAINAGE_CONNECTOR"
+            | "AECC_POND_STYLE"
+            | "AECC_DISP_REP_POND"
     ) {
         26
     } else {
         25
+    }
+}
+
+/// The class entry's DWG maintenance release: the pond style family is
+/// recorded with 26 (like its schema version), every other written class
+/// with 0.
+fn class_maintenance(dxf: &str) -> i32 {
+    if matches!(dxf, "AECC_POND_STYLE" | "AECC_DISP_REP_POND") {
+        26
+    } else {
+        0
     }
 }
 
@@ -212,6 +262,7 @@ pub(super) fn register(doc: &mut CadDocument, dxf: &str) -> Result<i16, DxfError
     entry.application_name = class.module.into();
     entry.proxy_flags = ProxyFlags(class.proxy_flags);
     entry.dwg_version = class_dwg_version(dxf);
+    entry.maintenance_version = class_maintenance(dxf);
     doc.classes.add_or_update(entry);
     doc.classes.get_by_name(dxf).map(|c| c.class_number).ok_or_else(|| invalid("civil class was not registered"))
 }
@@ -286,7 +337,7 @@ pub(super) fn put_plain_object(
     put_record(doc, dxf, handle, owner, reactors, false, fields, body)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "one argument per field of the record it writes")]
 fn put_record(
     doc: &mut CadDocument,
     dxf: &str,
@@ -327,6 +378,99 @@ pub(super) fn rewrite_object(doc: &mut CadDocument, handle: Handle, fields: impl
         fields(w);
         finish(w, &body);
     });
+    let mut object = old;
+    object.raw_dwg_data = Some(raw);
+    object.raw_dwg_handle_bits = handle_bits;
+    object.raw_dwg_version = Some(DxfVersion::AC1032);
+    doc.objects.insert(handle, ObjectType::Arch(object));
+    Ok(())
+}
+
+/// [`rewrite_object`] for records whose references stay the same: the
+/// record's handle-stream tail (owner, reactors, extension dictionary,
+/// class-body references) is carried over from the old record verbatim
+/// instead of being re-encoded.
+///
+/// Why: the reference application writes some records' references in a
+/// shorter relative form (a criterion-set record carries a 2-byte
+/// reference where re-encoding produces 3 bytes) while other records
+/// (the criteria themselves) carry exactly the re-encoded absolute
+/// form. The captures do not show the rule behind the choice, so the
+/// shared encoder is left untouched and records this lane rewrites
+/// keep the reference bytes the application wrote. The new handle
+/// stream is byte-aligned, so the splice replaces whole tail bits; the
+/// carried tail ends in the application's own 1-filled final byte.
+pub(super) fn rewrite_object_keeping_handle_tail(
+    doc: &mut CadDocument,
+    handle: Handle,
+    fields: impl FnOnce(&mut DwgMergedWriter),
+    body: Body,
+) -> Result<(), DxfError> {
+    let old = object(doc, handle).ok_or_else(|| invalid("no civil object to rewrite"))?.clone();
+    // The owner chunk's form in the record's own bytes: the rewrite
+    // re-encodes the record when its references change, and the owner
+    // chunk is part of the bytes the captures prove (the grading stages
+    // carry a relative owner chunk where the crate's default re-encode
+    // writes an absolute one). Unreadable bytes keep the crate's
+    // present choice.
+    let owner_form = old.raw_dwg_data.as_deref().and_then(|raw| {
+        let objects = crate::io::dwg::dwg_stream_readers::object_reader::DwgObjectReader::new(
+            Vec::new(),
+            doc.version,
+            Default::default(),
+        )
+        .ok()?;
+        let (_, mut reader) = objects.read_raw_record(raw, old.raw_dwg_handle_bits).ok()?;
+        let (_, form) = objects.read_common_non_entity_data_formed(&mut reader, 0);
+        reader.check_error().ok()?;
+        Some(form)
+    }).flatten();
+    let carried = match (&old.raw_dwg_data, old.raw_dwg_handle_bits) {
+        (Some(raw), bits) if bits > 0 => Some((raw.clone(), bits)),
+        _ => None,
+    };
+    // The tail is only faithful when the reference values it carries are
+    // the references the body wants; otherwise fall back to re-encoding.
+    let refs_unchanged = carried.as_ref().map_or(false, |_| {
+        let kind = |r: &Ref| r.0.code();
+        refs_of(&old).map_or(false, |r| {
+            r.len() == body.refs.len()
+                && r.iter().zip(&body.refs).all(|(a, b)| kind(a) == kind(b) && a.1 == b.1)
+        })
+    });
+    let type_code = register(doc, &old.dxf_name)?;
+    let mut writer = DwgObjectWriter::new(doc)?;
+    let (raw, handle_bits) = writer.encode_civil_object_with_owner_form(type_code, handle, old.owner, &old.reactors, &old.xdictionary_handle, owner_form, |w| {
+        w.write_bit_short(VERSION);
+        fields(w);
+        finish(w, &body);
+    });
+    if let (Some((old_raw, old_bits)), true) = (carried, refs_unchanged) {
+        let prefix_bits = raw.len() as i64 * 8 - handle_bits;
+        let old_total_bits = old_raw.len() as i64 * 8;
+        if prefix_bits > 0 && old_total_bits >= old_bits {
+            // Bit-precise splice: the new record's data prefix, then the
+            // old record's handle-stream tail verbatim (which ends in the
+            // application's own 1-filled final byte).
+            let total_bits = prefix_bits + old_bits;
+            let get = |buf: &[u8], i: i64| (buf[(i / 8) as usize] >> (7 - i % 8)) & 1;
+            let mut out = vec![0u8; ((total_bits + 7) / 8) as usize];
+            for i in 0..total_bits {
+                let bit = if i < prefix_bits {
+                    get(&raw, i)
+                } else {
+                    get(&old_raw, old_total_bits - old_bits + (i - prefix_bits))
+                };
+                out[(i / 8) as usize] |= bit << (7 - i % 8);
+            }
+            let mut object = old;
+            object.raw_dwg_data = Some(out);
+            object.raw_dwg_handle_bits = old_bits;
+            object.raw_dwg_version = Some(DxfVersion::AC1032);
+            doc.objects.insert(handle, ObjectType::Arch(object));
+            return Ok(());
+        }
+    }
     let mut object = old;
     object.raw_dwg_data = Some(raw);
     object.raw_dwg_handle_bits = handle_bits;
@@ -380,7 +524,44 @@ pub(super) fn put_entity(
         *slot = entity;
         return Ok(handle);
     }
-    doc.add_entity(entity).map_err(|_| invalid("civil entity was not added"))
+    doc.add_entity(entity).map_err(|e| invalid(&format!("civil entity was not added: {e}")))
+}
+
+/// New civil entities of one class (`commons` with new handles), as
+/// [`put_entity`] for each, `fields` writing the i-th one's fields. One
+/// writer encodes them all, so many entities do not scan the drawing once
+/// each.
+pub(super) fn put_new_entities(
+    doc: &mut CadDocument,
+    dxf: &str,
+    commons: Vec<EntityCommon>,
+    fields: impl Fn(usize, &mut DwgMergedWriter),
+    body: &Body,
+) -> Result<Vec<Handle>, DxfError> {
+    let type_code = register(doc, dxf)?;
+    let cpp = CLASSES.iter().find(|c| c.dxf == dxf).map(|c| c.cpp).unwrap_or("");
+    let mut writer = DwgObjectWriter::new(doc)?;
+    let entities: Vec<EntityType> = commons
+        .into_iter()
+        .enumerate()
+        .map(|(i, common)| {
+            let (raw, handle_bits) = writer.encode_architecture_entity(type_code, &common, |w| {
+                fields(i, w);
+                finish(w, body);
+            });
+            let mut data = ArchEntityData::from_parts(dxf, cpp, common.graphic_data.as_deref());
+            data.dwg_type_code = type_code;
+            data.dwg_handle_bits = handle_bits;
+            data.dwg_source_version = Some(DxfVersion::AC1032);
+            data.raw_dwg_data = Some(raw);
+            EntityType::Extended(Box::new(ExtendedEntity { common, data: ExtendedEntityData::Arch(data) }))
+        })
+        .collect();
+    drop(writer);
+    entities
+        .into_iter()
+        .map(|entity| doc.add_entity(entity).map_err(|e| invalid(&format!("civil entity was not added: {e}"))))
+        .collect()
 }
 
 /// The civil object at `handle`.
@@ -530,6 +711,29 @@ pub(super) fn read_node(doc: &CadDocument, node: Handle) -> Option<NodeTail> {
 /// Adds child `(key, record)` named `name` (when `key` is a text id) to
 /// a node, keeping everything else the node holds. Children are stored by
 /// hash bucket (key mod 8), a new one last in its bucket.
+/// A node keeps its children as a linear hash table (measured on the
+/// marker style collection: 57 and 58 children in 10 buckets, buckets 0
+/// and 1 split by key mod 16 and listed after bucket 7 as buckets 8 and
+/// 9): with `count` buckets and `n` the largest power of two (at least 8)
+/// not above it, a key's bucket is its key mod 2n when that is below
+/// `count`, else its key mod n.
+fn node_bucket(key: u32, count: u32) -> u32 {
+    let mut n = 8;
+    while n * 2 <= count {
+        n *= 2;
+    }
+    let h = key % (2 * n);
+    if h < count { h } else { key % n }
+}
+
+/// The bucket count the children's order shows: the smallest under which
+/// their buckets never go down (8 when none fits).
+fn node_buckets(children: &[(i32, u64)]) -> u32 {
+    (8..=(2 * children.len() as u32).max(8) + 16)
+        .find(|&b| children.windows(2).all(|w| node_bucket(w[0].0 as u32, b) <= node_bucket(w[1].0 as u32, b)))
+        .unwrap_or(8)
+}
+
 pub(super) fn add_node_child(doc: &mut CadDocument, node: Handle, key: i32, child: Handle, name: &str) -> Result<(), DxfError> {
     let mut n = read_node(doc, node).ok_or_else(|| invalid("node record cannot be read"))?;
     let o = object(doc, node).ok_or_else(|| invalid("node record cannot be read"))?;
@@ -538,7 +742,8 @@ pub(super) fn add_node_child(doc: &mut CadDocument, node: Handle, key: i32, chil
     // Pair each text-keyed child with its name to keep them together.
     let mut names = n.names.clone().into_iter();
     let mut list: Vec<(i32, u64, Option<String>)> = n.children.iter().map(|c| (c.0, c.1, text(c.0).then(|| names.next().unwrap_or_default()))).collect();
-    let bucket = |k: i32| k as u32 % 8;
+    let buckets = node_buckets(&n.children);
+    let bucket = |k: i32| node_bucket(k as u32, buckets);
     let at = list.iter().position(|c| bucket(c.0) > bucket(key)).unwrap_or(list.len());
     list.insert(at, (key, child.value(), text(key).then(|| name.to_string())));
     n.children = list.iter().map(|c| (c.0, c.1)).collect();
@@ -546,6 +751,72 @@ pub(super) fn add_node_child(doc: &mut CadDocument, node: Handle, key: i32, chil
     refs.extend(n.refs);
     let mut strings = n.own;
     strings.extend(list.iter().filter_map(|c| c.2.clone()));
+    strings.extend(n.texts);
+    put_object(
+        doc,
+        &dxf,
+        node,
+        owner,
+        reactors,
+        |w| {
+            w.write_bit_long(n.key);
+            w.write_bit_long(n.children.len() as i32);
+            for c in &n.children {
+                w.write_bit_long(c.0);
+            }
+            bits(w, &n.bits);
+        },
+        Body { refs, strings },
+    )
+}
+
+/// Takes child `child` out of a node, keeping everything else the node
+/// holds (the other children keep their order, so their buckets stand).
+pub(super) fn remove_node_child(doc: &mut CadDocument, node: Handle, child: Handle) -> Result<(), DxfError> {
+    let mut n = read_node(doc, node).ok_or_else(|| invalid("node record cannot be read"))?;
+    let o = object(doc, node).ok_or_else(|| invalid("node record cannot be read"))?;
+    let (dxf, owner, reactors) = (o.dxf_name.clone(), o.owner, o.reactors.clone());
+    let text = |k: i32| k as u32 & 0x8000_0000 != 0;
+    let mut names = n.names.clone().into_iter();
+    let list: Vec<(i32, u64, Option<String>)> = n.children.iter().map(|c| (c.0, c.1, text(c.0).then(|| names.next().unwrap_or_default()))).filter(|c| c.1 != child.value()).collect();
+    n.children = list.iter().map(|c| (c.0, c.1)).collect();
+    let mut refs: Vec<Ref> = list.iter().map(|c| soft_owner(c.1)).collect();
+    refs.extend(n.refs);
+    let mut strings = n.own;
+    strings.extend(list.iter().filter_map(|c| c.2.clone()));
+    strings.extend(n.texts);
+    put_object(
+        doc,
+        &dxf,
+        node,
+        owner,
+        reactors,
+        |w| {
+            w.write_bit_long(n.key);
+            w.write_bit_long(n.children.len() as i32);
+            for c in &n.children {
+                w.write_bit_long(c.0);
+            }
+            bits(w, &n.bits);
+        },
+        Body { refs, strings },
+    )
+}
+
+/// Renames child `child` of a node: the name the node keeps for it when
+/// its key is a text id (a child keyed by a number is named by its own
+/// record); everything else the node holds stays.
+pub(super) fn rename_node_child(doc: &mut CadDocument, node: Handle, child: Handle, name: &str) -> Result<(), DxfError> {
+    let mut n = read_node(doc, node).ok_or_else(|| invalid("node record cannot be read"))?;
+    let o = object(doc, node).ok_or_else(|| invalid("node record cannot be read"))?;
+    let (dxf, owner, reactors) = (o.dxf_name.clone(), o.owner, o.reactors.clone());
+    let text = |k: i32| k as u32 & 0x8000_0000 != 0;
+    let Some(at) = n.children.iter().filter(|c| text(c.0)).position(|c| c.1 == child.value()) else { return Ok(()) };
+    n.names[at] = name.to_string();
+    let mut refs: Vec<Ref> = n.children.iter().map(|c| soft_owner(c.1)).collect();
+    refs.extend(n.refs);
+    let mut strings = n.own;
+    strings.extend(n.names);
     strings.extend(n.texts);
     put_object(
         doc,

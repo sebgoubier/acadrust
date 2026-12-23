@@ -187,12 +187,10 @@ fn copy_decompressed_chunks(
 #[inline]
 fn next_byte(buffer: &[u8], source_index: &mut u32) -> Option<u32> {
     let idx = *source_index as usize;
-    if idx < buffer.len() {
+    (idx < buffer.len()).then(|| {
         *source_index += 1;
-        Some(buffer[idx] as u32)
-    } else {
-        None
-    }
+        buffer[idx] as u32
+    })
 }
 
 /// Decode instruction opcodes to determine match length and back-reference offset.
@@ -449,6 +447,7 @@ fn copy_n_reordered(src: &[u8], si: usize, dst: &mut [u8], di: usize, length: us
             copy_8b(src, si + 2, dst, di + 21);
             copy_2b(src, si, dst, di + 29);
         }
+        #[expect(clippy::unreachable, reason = "the loop above leaves fewer than 32 bytes")]
         _ => unreachable!("copy_n_reordered called with length >= 32"),
     }
 }

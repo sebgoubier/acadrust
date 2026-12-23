@@ -17,6 +17,7 @@
 //! ACADRUST_GOLDEN_0718=/path/to/0718-mbmdmc.dwg cargo test --test annotative_context_encoder -- --ignored
 //! ```
 
+use std::f64::consts::FRAC_1_SQRT_2;
 use std::io::Cursor;
 use std::path::PathBuf;
 
@@ -187,7 +188,7 @@ fn synth_roundtrip_leaf(
         kind,
     };
     doc.objects
-        .insert(leaf_h, ObjectType::ObjectContextData(ctx));
+        .insert(leaf_h, ObjectType::ObjectContextData(Box::new(ctx)));
 
     let rt = roundtrip(&doc);
     let (h, c) = rt
@@ -295,7 +296,7 @@ fn synth_mtext_columns_roundtrips() {
     // Dynamic columns with explicit heights — exercises the column branch.
     let kind = ObjectContextKind::MText(MTextContext {
         attachment: 1,
-        x_axis_dir: Vector3::new(0.7071, 0.7071, 0.0),
+        x_axis_dir: Vector3::new(FRAC_1_SQRT_2, FRAC_1_SQRT_2, 0.0),
         insertion: Vector3::new(1.0, 2.0, 3.0),
         rect_width: 100.0,
         rect_height: 50.0,

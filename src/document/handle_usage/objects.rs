@@ -114,6 +114,7 @@ fn context(v: &ObjectContextData, u: &mut HandleUsage) -> Result<()> {
                     def_pt: _,
                 }
                 | DimSubtype::RadialLarge {
+                    first_arc_pt: _,
                     ovr_center: _,
                     jog_point: _,
                 }
@@ -123,7 +124,7 @@ fn context(v: &ObjectContextData, u: &mut HandleUsage) -> Result<()> {
                 } => {}
             }
         }
-        ObjectContextKind::HatchScale(h) => super::entities::hatch_context(h, u),
+        ObjectContextKind::HatchScale(h) => entities::hatch_context(h, u),
         ObjectContextKind::HatchView(h) => {
             let HatchViewContext {
                 hatch: _,
@@ -133,7 +134,7 @@ fn context(v: &ObjectContextData, u: &mut HandleUsage) -> Result<()> {
                 evaluate_hatch: _,
             } = h;
             u.protect(h.view);
-            super::entities::hatch_context(&h.hatch, u);
+            entities::hatch_context(&h.hatch, u);
         }
         ObjectContextKind::Opaque
         | ObjectContextKind::MLeader(_)
@@ -308,7 +309,7 @@ pub(super) fn visit(key: Handle, o: &ObjectType, u: &mut HandleUsage) -> Result<
                 shade_plot_dpi: _,
                 plot_view_handle: _,
                 visual_style_handle: _,
-            } = v;
+            } = &**v;
             u.protect(v.owner);
             u.protect(v.block_record);
             u.protect(v.viewport);
@@ -433,7 +434,7 @@ pub(super) fn visit(key: Handle, o: &ObjectType, u: &mut HandleUsage) -> Result<
                 is_annotative: _,
                 property_changed: _,
                 unknown_flag_298: _,
-            } = v;
+            } = &**v;
             u.protect(v.owner_handle);
             u.optional(v.line_type_handle);
             u.optional(v.arrowhead_handle);
@@ -469,7 +470,7 @@ pub(super) fn visit(key: Handle, o: &ObjectType, u: &mut HandleUsage) -> Result<
                 modern_overrides: _,
                 annotative: _,
                 raw_dxf_codes: _,
-            } = v;
+            } = &**v;
             u.protect(v.owner_handle);
             u.protect(v.modern_cell_style_handle);
             if v.raw_dxf_codes.is_some() {
@@ -487,6 +488,7 @@ pub(super) fn visit(key: Handle, o: &ObjectType, u: &mut HandleUsage) -> Result<
                     data_type: _,
                     unit_type: _,
                     format_string: _,
+                    rotation: _,
                     left_border: _,
                     right_border: _,
                     top_border: _,
@@ -535,7 +537,7 @@ pub(super) fn visit(key: Handle, o: &ObjectType, u: &mut HandleUsage) -> Result<
                 is_default: _,
                 scale: _,
                 kind: _,
-            } = v;
+            } = &**v;
             u.protect(v.owner_handle);
             u.refs(&v.reactors);
             u.optional(v.xdictionary_handle);
@@ -830,11 +832,12 @@ const _: fn(&TableCellBorder) = |v| {
         color: _,
         is_invisible: _,
         double_line_spacing: _,
+        line_type: _,
     } = v;
 };
 
 #[cfg(test)]
-#[allow(clippy::field_reassign_with_default)] // Independently mutate one carrier per case.
+#[expect(clippy::field_reassign_with_default, reason = "each case mutates one field of a default value on its own")]
 mod slot_tests {
     use super::*;
     const HIGH: u64 = (1u64 << 53) + 17;
@@ -883,7 +886,7 @@ mod slot_tests {
             v.handle = Handle::new(700);
             v.owner = Handle::new(HIGH);
             let mut u = HandleUsage::new();
-            visit(v.handle, &ObjectType::Layout(v), &mut u).unwrap();
+            visit(v.handle, &ObjectType::Layout(Box::new(v)), &mut u).unwrap();
             assert_eq!(u.max, HIGH, "Layout.owner");
         }
         {
@@ -891,7 +894,7 @@ mod slot_tests {
             v.handle = Handle::new(700);
             v.block_record = Handle::new(HIGH);
             let mut u = HandleUsage::new();
-            visit(v.handle, &ObjectType::Layout(v), &mut u).unwrap();
+            visit(v.handle, &ObjectType::Layout(Box::new(v)), &mut u).unwrap();
             assert_eq!(u.max, HIGH, "Layout.block_record");
         }
         {
@@ -899,7 +902,7 @@ mod slot_tests {
             v.handle = Handle::new(700);
             v.viewport = Handle::new(HIGH);
             let mut u = HandleUsage::new();
-            visit(v.handle, &ObjectType::Layout(v), &mut u).unwrap();
+            visit(v.handle, &ObjectType::Layout(Box::new(v)), &mut u).unwrap();
             assert_eq!(u.max, HIGH, "Layout.viewport");
         }
         {
@@ -907,7 +910,7 @@ mod slot_tests {
             v.handle = Handle::new(700);
             v.viewports = vec![Handle::new(HIGH)];
             let mut u = HandleUsage::new();
-            visit(v.handle, &ObjectType::Layout(v), &mut u).unwrap();
+            visit(v.handle, &ObjectType::Layout(Box::new(v)), &mut u).unwrap();
             assert_eq!(u.max, HIGH, "Layout.viewports");
         }
         {
@@ -915,7 +918,7 @@ mod slot_tests {
             v.handle = Handle::new(700);
             v.base_ucs = Handle::new(HIGH);
             let mut u = HandleUsage::new();
-            visit(v.handle, &ObjectType::Layout(v), &mut u).unwrap();
+            visit(v.handle, &ObjectType::Layout(Box::new(v)), &mut u).unwrap();
             assert_eq!(u.max, HIGH, "Layout.base_ucs");
         }
         {
@@ -923,7 +926,7 @@ mod slot_tests {
             v.handle = Handle::new(700);
             v.named_ucs = Handle::new(HIGH);
             let mut u = HandleUsage::new();
-            visit(v.handle, &ObjectType::Layout(v), &mut u).unwrap();
+            visit(v.handle, &ObjectType::Layout(Box::new(v)), &mut u).unwrap();
             assert_eq!(u.max, HIGH, "Layout.named_ucs");
         }
         {
@@ -931,7 +934,7 @@ mod slot_tests {
             v.handle = Handle::new(700);
             v.reactors = vec![Handle::new(HIGH)];
             let mut u = HandleUsage::new();
-            visit(v.handle, &ObjectType::Layout(v), &mut u).unwrap();
+            visit(v.handle, &ObjectType::Layout(Box::new(v)), &mut u).unwrap();
             assert_eq!(u.max, HIGH, "Layout.reactors");
         }
         {
@@ -939,7 +942,7 @@ mod slot_tests {
             v.handle = Handle::new(700);
             v.xdictionary_handle = Some(Handle::new(HIGH));
             let mut u = HandleUsage::new();
-            visit(v.handle, &ObjectType::Layout(v), &mut u).unwrap();
+            visit(v.handle, &ObjectType::Layout(Box::new(v)), &mut u).unwrap();
             assert_eq!(u.max, HIGH, "Layout.xdictionary_handle");
         }
         {
@@ -947,7 +950,7 @@ mod slot_tests {
             v.handle = Handle::new(700);
             v.plot_view_handle = Handle::new(HIGH);
             let mut u = HandleUsage::new();
-            visit(v.handle, &ObjectType::Layout(v), &mut u).unwrap();
+            visit(v.handle, &ObjectType::Layout(Box::new(v)), &mut u).unwrap();
             assert_eq!(u.max, HIGH, "Layout.plot_view_handle");
         }
         {
@@ -955,7 +958,7 @@ mod slot_tests {
             v.handle = Handle::new(700);
             v.visual_style_handle = Handle::new(HIGH);
             let mut u = HandleUsage::new();
-            visit(v.handle, &ObjectType::Layout(v), &mut u).unwrap();
+            visit(v.handle, &ObjectType::Layout(Box::new(v)), &mut u).unwrap();
             assert_eq!(u.max, HIGH, "Layout.visual_style_handle");
         }
         {
@@ -995,7 +998,7 @@ mod slot_tests {
             v.handle = Handle::new(700);
             v.owner = Handle::new(HIGH);
             let mut u = HandleUsage::new();
-            visit(v.handle, &ObjectType::PlotSettings(v), &mut u).unwrap();
+            visit(v.handle, &ObjectType::PlotSettings(Box::new(v)), &mut u).unwrap();
             assert_eq!(u.max, HIGH, "PlotSettings.owner");
         }
         {
@@ -1003,7 +1006,7 @@ mod slot_tests {
             v.handle = Handle::new(700);
             v.reactors = vec![Handle::new(HIGH)];
             let mut u = HandleUsage::new();
-            visit(v.handle, &ObjectType::PlotSettings(v), &mut u).unwrap();
+            visit(v.handle, &ObjectType::PlotSettings(Box::new(v)), &mut u).unwrap();
             assert_eq!(u.max, HIGH, "PlotSettings.reactors");
         }
         {
@@ -1011,7 +1014,7 @@ mod slot_tests {
             v.handle = Handle::new(700);
             v.xdictionary_handle = Some(Handle::new(HIGH));
             let mut u = HandleUsage::new();
-            visit(v.handle, &ObjectType::PlotSettings(v), &mut u).unwrap();
+            visit(v.handle, &ObjectType::PlotSettings(Box::new(v)), &mut u).unwrap();
             assert_eq!(u.max, HIGH, "PlotSettings.xdictionary_handle");
         }
         {
@@ -1019,7 +1022,7 @@ mod slot_tests {
             v.handle = Handle::new(700);
             v.plot_view_handle = Handle::new(HIGH);
             let mut u = HandleUsage::new();
-            visit(v.handle, &ObjectType::PlotSettings(v), &mut u).unwrap();
+            visit(v.handle, &ObjectType::PlotSettings(Box::new(v)), &mut u).unwrap();
             assert_eq!(u.max, HIGH, "PlotSettings.plot_view_handle");
         }
         {
@@ -1027,7 +1030,7 @@ mod slot_tests {
             v.handle = Handle::new(700);
             v.visual_style_handle = Handle::new(HIGH);
             let mut u = HandleUsage::new();
-            visit(v.handle, &ObjectType::PlotSettings(v), &mut u).unwrap();
+            visit(v.handle, &ObjectType::PlotSettings(Box::new(v)), &mut u).unwrap();
             assert_eq!(u.max, HIGH, "PlotSettings.visual_style_handle");
         }
         {
@@ -1035,7 +1038,7 @@ mod slot_tests {
             v.handle = Handle::new(700);
             v.owner_handle = Handle::new(HIGH);
             let mut u = HandleUsage::new();
-            visit(v.handle, &ObjectType::MultiLeaderStyle(v), &mut u).unwrap();
+            visit(v.handle, &ObjectType::MultiLeaderStyle(Box::new(v)), &mut u).unwrap();
             assert_eq!(u.max, HIGH, "MultiLeaderStyle.owner_handle");
         }
         {
@@ -1043,7 +1046,7 @@ mod slot_tests {
             v.handle = Handle::new(700);
             v.line_type_handle = Some(Handle::new(HIGH));
             let mut u = HandleUsage::new();
-            visit(v.handle, &ObjectType::MultiLeaderStyle(v), &mut u).unwrap();
+            visit(v.handle, &ObjectType::MultiLeaderStyle(Box::new(v)), &mut u).unwrap();
             assert_eq!(u.max, HIGH, "MultiLeaderStyle.line_type_handle");
         }
         {
@@ -1051,7 +1054,7 @@ mod slot_tests {
             v.handle = Handle::new(700);
             v.arrowhead_handle = Some(Handle::new(HIGH));
             let mut u = HandleUsage::new();
-            visit(v.handle, &ObjectType::MultiLeaderStyle(v), &mut u).unwrap();
+            visit(v.handle, &ObjectType::MultiLeaderStyle(Box::new(v)), &mut u).unwrap();
             assert_eq!(u.max, HIGH, "MultiLeaderStyle.arrowhead_handle");
         }
         {
@@ -1059,7 +1062,7 @@ mod slot_tests {
             v.handle = Handle::new(700);
             v.text_style_handle = Some(Handle::new(HIGH));
             let mut u = HandleUsage::new();
-            visit(v.handle, &ObjectType::MultiLeaderStyle(v), &mut u).unwrap();
+            visit(v.handle, &ObjectType::MultiLeaderStyle(Box::new(v)), &mut u).unwrap();
             assert_eq!(u.max, HIGH, "MultiLeaderStyle.text_style_handle");
         }
         {
@@ -1067,7 +1070,7 @@ mod slot_tests {
             v.handle = Handle::new(700);
             v.block_content_handle = Some(Handle::new(HIGH));
             let mut u = HandleUsage::new();
-            visit(v.handle, &ObjectType::MultiLeaderStyle(v), &mut u).unwrap();
+            visit(v.handle, &ObjectType::MultiLeaderStyle(Box::new(v)), &mut u).unwrap();
             assert_eq!(u.max, HIGH, "MultiLeaderStyle.block_content_handle");
         }
         {
@@ -1075,7 +1078,7 @@ mod slot_tests {
             v.handle = Handle::new(700);
             v.owner_handle = Handle::new(HIGH);
             let mut u = HandleUsage::new();
-            visit(v.handle, &ObjectType::TableStyle(v), &mut u).unwrap();
+            visit(v.handle, &ObjectType::TableStyle(Box::new(v)), &mut u).unwrap();
             assert_eq!(u.max, HIGH, "TableStyle.owner_handle");
         }
         {
@@ -1083,7 +1086,7 @@ mod slot_tests {
             v.handle = Handle::new(700);
             v.modern_cell_style_handle = Handle::new(HIGH);
             let mut u = HandleUsage::new();
-            visit(v.handle, &ObjectType::TableStyle(v), &mut u).unwrap();
+            visit(v.handle, &ObjectType::TableStyle(Box::new(v)), &mut u).unwrap();
             assert_eq!(u.max, HIGH, "TableStyle.modern_cell_style_handle");
         }
         {
@@ -1099,7 +1102,7 @@ mod slot_tests {
             v.handle = Handle::new(700);
             v.owner_handle = Handle::new(HIGH);
             let mut u = HandleUsage::new();
-            visit(v.handle, &ObjectType::ObjectContextData(v), &mut u).unwrap();
+            visit(v.handle, &ObjectType::ObjectContextData(Box::new(v)), &mut u).unwrap();
             assert_eq!(u.max, HIGH, "ObjectContextData.owner_handle");
         }
         {
@@ -1107,7 +1110,7 @@ mod slot_tests {
             v.handle = Handle::new(700);
             v.reactors = vec![Handle::new(HIGH)];
             let mut u = HandleUsage::new();
-            visit(v.handle, &ObjectType::ObjectContextData(v), &mut u).unwrap();
+            visit(v.handle, &ObjectType::ObjectContextData(Box::new(v)), &mut u).unwrap();
             assert_eq!(u.max, HIGH, "ObjectContextData.reactors");
         }
         {
@@ -1115,7 +1118,7 @@ mod slot_tests {
             v.handle = Handle::new(700);
             v.xdictionary_handle = Some(Handle::new(HIGH));
             let mut u = HandleUsage::new();
-            visit(v.handle, &ObjectType::ObjectContextData(v), &mut u).unwrap();
+            visit(v.handle, &ObjectType::ObjectContextData(Box::new(v)), &mut u).unwrap();
             assert_eq!(u.max, HIGH, "ObjectContextData.xdictionary_handle");
         }
         {
@@ -1123,7 +1126,7 @@ mod slot_tests {
             v.handle = Handle::new(700);
             v.scale = Handle::new(HIGH);
             let mut u = HandleUsage::new();
-            visit(v.handle, &ObjectType::ObjectContextData(v), &mut u).unwrap();
+            visit(v.handle, &ObjectType::ObjectContextData(Box::new(v)), &mut u).unwrap();
             assert_eq!(u.max, HIGH, "ObjectContextData.scale");
         }
         {
@@ -1238,7 +1241,7 @@ mod slot_tests {
                     90,
                     XRecordValue::Handle(Handle::new(HIGH)),
                 )),
-                _ => unreachable!(),
+                _ => panic!("no case {case}"),
             }
             let mut u = HandleUsage::new();
             assert!(visit(v.handle, &ObjectType::XRecord(v), &mut u).is_err());
@@ -1280,7 +1283,7 @@ mod slot_tests {
         v.handle = Handle::new(700);
         v.data_row_style.text_style_handle = Some(Handle::new(HIGH));
         let mut u = HandleUsage::new();
-        visit(v.handle, &ObjectType::TableStyle(v), &mut u).unwrap();
+        visit(v.handle, &ObjectType::TableStyle(Box::new(v)), &mut u).unwrap();
         assert_eq!(u.max, HIGH);
     }
     #[test]
@@ -1309,13 +1312,12 @@ mod slot_tests {
         d.block = Handle::new(HIGH);
         v.kind = ObjectContextKind::Dim(d);
         let mut u = HandleUsage::new();
-        visit(v.handle, &ObjectType::ObjectContextData(v), &mut u).unwrap();
+        visit(v.handle, &ObjectType::ObjectContextData(Box::new(v)), &mut u).unwrap();
         assert_eq!(u.max, HIGH);
     }
 }
 
 #[cfg(test)]
-#[allow(clippy::field_reassign_with_default)] // Independently mutate one carrier per case.
 mod refusal_tests {
     use super::*;
     #[test]
@@ -1324,31 +1326,31 @@ mod refusal_tests {
             ObjectType::Group(Group::default()),
             ObjectType::ImageDefinition(ImageDefinition::default()),
             ObjectType::UnderlayDefinition(UnderlayDefinition::default()),
-            ObjectType::TableContent(crate::entities::Table::new(
+            ObjectType::TableContent(Box::new(crate::entities::Table::new(
                 crate::types::Vector3::ZERO,
                 1,
                 1,
-            )),
-            ObjectType::TableTemplate(crate::entities::Table::new(
+            ))),
+            ObjectType::TableTemplate(Box::new(crate::entities::Table::new(
                 crate::types::Vector3::ZERO,
                 1,
                 1,
-            )),
+            ))),
             ObjectType::VisualStyle(VisualStyle::default()),
-            ObjectType::Material(Material::default()),
+            ObjectType::Material(Box::new(Material::default())),
             ObjectType::ImageDefinitionReactor(ImageDefinitionReactor::new(Handle::NULL)),
-            ObjectType::GeoData(GeoData::default()),
-            ObjectType::SpatialFilter(SpatialFilter::default()),
+            ObjectType::GeoData(Box::new(GeoData::default())),
+            ObjectType::SpatialFilter(Box::new(SpatialFilter::default())),
             ObjectType::RasterVariables(RasterVariables::default()),
             ObjectType::BookColor(BookColor::default()),
             ObjectType::WipeoutVariables(WipeoutVariables::default()),
-            ObjectType::BlockVisibilityParameter(BlockVisibilityParameter::default()),
+            ObjectType::BlockVisibilityParameter(Box::new(BlockVisibilityParameter::default())),
             ObjectType::DynamicBlock(DynamicBlockObject::new("PROBE", "Probe")),
             ObjectType::ClassObject(ClassObject::default()),
             ObjectType::DataObject(DataObject::default()),
-            ObjectType::Field(Field::default()),
+            ObjectType::Field(Box::new(Field::default())),
             ObjectType::FieldList(FieldList::default()),
-            ObjectType::RegisteredClass(RegisteredClassObject::default()),
+            ObjectType::RegisteredClass(Box::new(RegisteredClassObject::default())),
             ObjectType::DgnLineStyle(DgnLineStyleObject {
                 handle: Handle::NULL,
                 owner: Handle::NULL,
@@ -1361,7 +1363,7 @@ mod refusal_tests {
                     object_ids: vec![],
                 },
             }),
-            ObjectType::ProxyObject(ProxyObject::default()),
+            ObjectType::ProxyObject(Box::new(ProxyObject::default())),
             ObjectType::Arch(crate::classes::arch::ArchObject::new(
                 "PROBE",
                 Handle::NULL,
@@ -1382,7 +1384,7 @@ mod refusal_tests {
 }
 
 #[cfg(test)]
-#[allow(clippy::field_reassign_with_default)] // Independently mutate one carrier per case.
+#[expect(clippy::field_reassign_with_default, reason = "each case mutates one field of a default value on its own")]
 mod more_nested_tests {
     use super::*;
     #[test]
@@ -1405,7 +1407,7 @@ mod more_nested_tests {
                     v.modern_style = Some(c);
                 }
                 let mut u = HandleUsage::new();
-                visit(v.handle, &ObjectType::TableStyle(v), &mut u).unwrap();
+                visit(v.handle, &ObjectType::TableStyle(Box::new(v)), &mut u).unwrap();
                 assert_eq!(u.max, 9000);
             }
         }
@@ -1413,7 +1415,6 @@ mod more_nested_tests {
 }
 
 #[cfg(test)]
-#[allow(clippy::field_reassign_with_default)] // Independently mutate one carrier per case.
 mod context_refusal_tests {
     use super::*;
     #[test]
@@ -1460,7 +1461,7 @@ mod context_refusal_tests {
             assert!(matches!(
                 visit(
                     v.handle,
-                    &ObjectType::ObjectContextData(v),
+                    &ObjectType::ObjectContextData(Box::new(v)),
                     &mut HandleUsage::new()
                 ),
                 Err(HandleReservationError::UninspectableData { .. })
@@ -1509,7 +1510,7 @@ mod context_refusal_tests {
                 kind,
             };
             let mut u = HandleUsage::new();
-            visit(v.handle, &ObjectType::ObjectContextData(v), &mut u).unwrap();
+            visit(v.handle, &ObjectType::ObjectContextData(Box::new(v)), &mut u).unwrap();
             assert_eq!(u.max, 9000);
         }
     }

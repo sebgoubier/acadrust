@@ -336,7 +336,7 @@ pub struct PartsExport {
 /// skipped and fallback entities of the whole drawing.
 pub fn export_document_parts(doc: &CadDocument, options: &GlbOptions) -> PartsExport {
     let (scene, setup) = compile_for_export(doc, options);
-    let mut parts: Vec<(Handle, Vec<Kept>, Dropped)> = Vec::new();
+    let mut parts: Vec<(Handle, Vec<Kept<'_>>, Dropped)> = Vec::new();
     let mut slot: HashMap<Handle, usize> = HashMap::new();
     for fill in &scene.fills {
         let handle = fill.source.selection_handle();
@@ -469,8 +469,8 @@ fn material_tag(
 
 /// `name` without a trailing ` (category)`, as in `Steel (metal)`.
 fn without_category(name: &str) -> &str {
-    match name.rfind(" (") {
-        Some(at) if name.ends_with(')') && !name[..at].trim().is_empty() => &name[..at],
+    match name.rsplit_once(" (") {
+        Some((base, _)) if name.ends_with(')') && !base.trim().is_empty() => base,
         _ => name,
     }
 }
@@ -698,7 +698,7 @@ fn box_uv(point: V3, face_normal: V3) -> [f32; 2] {
 }
 
 fn build(
-    kept: Vec<Kept>,
+    kept: Vec<Kept<'_>>,
     dropped: Dropped,
     setup: &Setup,
     skipped: &[SkippedEntity],
@@ -1136,12 +1136,11 @@ fn write_glb(primitives: &[Primitive], report: &ExportReport) -> Vec<u8> {
 
 /// The GLB container: header, JSON chunk padded with spaces, and a BIN chunk
 /// padded with zeros when there is binary data.
-fn glb_container(root: &Value, bin: Vec<u8>) -> Vec<u8> {
+fn glb_container(root: &Value, mut bin: Vec<u8>) -> Vec<u8> {
     let mut json_bytes = serde_json::to_vec(root).expect("glTF JSON is always serializable");
     while json_bytes.len() % 4 != 0 {
         json_bytes.push(b' ');
     }
-    let mut bin = bin;
     while bin.len() % 4 != 0 {
         bin.push(0);
     }

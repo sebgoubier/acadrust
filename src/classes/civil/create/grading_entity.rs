@@ -31,6 +31,7 @@ use super::support::*;
 use crate::error::DxfError;
 use crate::types::Handle;
 use crate::CadDocument;
+use std::fmt::Write as _;
 
 /// The verbatim parts of a source grading record: everything the writer
 /// cannot derive. Extracted from a record the application wrote (the
@@ -110,7 +111,7 @@ fn pool_head_bits(head: &[(u8, u32); 4]) -> String {
     let mut b = String::with_capacity(137);
     b.push_str(POOL_HEAD_PREFIX);
     for (tag, value) in head {
-        b.push_str(&format!("{tag:04b}{value:028b}"));
+        write!(b, "{tag:04b}{value:028b}").unwrap();
     }
     b.push_str(POOL_HEAD_SUFFIX);
     b
@@ -150,6 +151,67 @@ pub fn add_grading_pool_head(doc: &mut CadDocument, anchor: [f64; 3], layer: Opt
     add_grading_minimal(doc, Handle::NULL, Handle::NULL, &GradingSkeleton::pool(), anchor, layer)
 }
 
+/// Adds the grading the application gives a face of a site that a
+/// feature line closes outside every parcel (FX04, FX07; acadrust#1012),
+/// at `anchor` (the face's label point, at the mean elevation of the
+/// nodes round it). The skeleton is the record the application wrote for
+/// the lens in acadrust#1012's `parcel-free-double-crossing.dwg`: the
+/// pool head with every slot 0, one section with counter 2, the 744-bit
+/// run, on layer 0; the references are null, as [`add_grading_minimal`]
+/// writes them.
+pub(super) fn add_face_grading(doc: &mut CadDocument, anchor: [f64; 3]) -> Result<Handle, DxfError> {
+    add_grading_minimal(doc, Handle::NULL, Handle::NULL, &face_skeleton(), anchor, None)
+}
+
+pub(super) fn face_skeleton() -> GradingSkeleton {
+    GradingSkeleton { head_bits: pool_head_bits(&[(0, 0); 4]), section_counters: vec![2], run: [0, 0, 0], ..GradingSkeleton::pool() }
+}
+
+/// Moves the grading of a face to `anchor` (the label of the part of the
+/// face it stays with, at the mean elevation of the part's nodes), keeping
+/// its record's references: the application rewrites the grading of a
+/// face a feature line splits so (measured: (1025, 45, 2.5) to
+/// (1025, 42.5, 0), the site and label style kept).
+pub(super) fn move_face_grading(doc: &mut CadDocument, grading: Handle, anchor: [f64; 3]) -> Result<(), DxfError> {
+    let Some(crate::entities::EntityType::Extended(x)) = doc.get_entity(grading) else { return Err(invalid("the face's grading is missing")) };
+    let crate::entities::ExtendedEntityData::Arch(a) = &x.data else { return Err(invalid("the face's grading is not a grading")) };
+    if a.dxf_name != "AECC_GRADING" {
+        return Err(invalid("the face's grading is not a grading"));
+    }
+    let refs = a.typed_handles();
+    let (site, label_style) = (refs.get(1).map_or(0, |r| r.0), refs.get(4).map_or(0, |r| r.0));
+    let common = x.common.clone();
+    write_grading(doc, common, Handle::new(site), Handle::new(label_style), &face_skeleton(), anchor)?;
+    Ok(())
+}
+
+/// The anchor a grading record holds, read by the record's grammar (see
+/// [`write_grading`]): the six head shorts, the schema long, three
+/// shorts, the 137-bit pool head, two shorts, the anchor, the `16, k`
+/// shorts (16, or 17 once the application saved it) and the anchor again.
+/// A record whose fields do not check out gives `None`. The anchor is
+/// where the grading's center marker and label stand.
+pub fn grading_anchor(doc: &CadDocument, grading: Handle) -> Option<[f64; 3]> {
+    let Some(crate::entities::EntityType::Extended(x)) = doc.get_entity(grading) else { return None };
+    let crate::entities::ExtendedEntityData::Arch(a) = &x.data else { return None };
+    let (data, start, end) = a.main_stream()?;
+    let mut b = super::super::bits::Bits::new(data, start, end);
+    for _ in 0..6 {
+        b.bit_short()?;
+    }
+    b.bit_long()?;
+    for _ in 0..3 {
+        b.bit_short()?;
+    }
+    b.skip(137)?;
+    b.bit_short()?;
+    b.bit_short()?;
+    let p = [b.bit_double()?, b.bit_double()?, b.bit_double()?];
+    (matches!(b.bit_short()?, 16 | 17) && (1..=8).contains(&b.bit_short()?)).then_some(())?;
+    let q = [b.bit_double()?, b.bit_double()?, b.bit_double()?];
+    (p == q && p.iter().all(|v| v.is_finite())).then_some(p)
+}
+
 /// Adds a minimal grading entity: `skeleton` (verbatim from a source
 /// record the application wrote) around the typed `anchor`. This is the
 /// adopt-test writer, verified against the reference application end to
@@ -174,9 +236,6 @@ pub fn add_grading_minimal(doc: &mut CadDocument, parcel: Handle, label_style: H
     if parcel != Handle::NULL || label_style != Handle::NULL {
         return Err(invalid("the adopt-test writer writes null references (the application re-points them on save); non-null references are not verified"));
     }
-    if !anchor.iter().all(|v| v.is_finite()) {
-        return Err(invalid("the grading anchor needs finite coordinates"));
-    }
     let layer = layer.unwrap_or("0");
     let layer_handle = doc.layers.get(layer).map(|l| l.handle).ok_or_else(|| invalid("layer does not exist"))?;
     let common = crate::entities::EntityCommon {
@@ -186,6 +245,13 @@ pub fn add_grading_minimal(doc: &mut CadDocument, parcel: Handle, label_style: H
         layer_handle: Some(layer_handle),
         ..crate::entities::EntityCommon::default()
     };
+    write_grading(doc, common, parcel, label_style, skeleton, anchor)
+}
+
+pub(super) fn write_grading(doc: &mut CadDocument, common: crate::entities::EntityCommon, parcel: Handle, label_style: Handle, skeleton: &GradingSkeleton, anchor: [f64; 3]) -> Result<Handle, DxfError> {
+    if !anchor.iter().all(|v| v.is_finite()) {
+        return Err(invalid("the grading anchor needs finite coordinates"));
+    }
     let head_bits = skeleton.head_bits.clone();
     let k = skeleton.k;
     let counters = skeleton.section_counters.clone();
@@ -271,7 +337,7 @@ mod tests {
         assert!(skeleton(&bits, 3, &[1, 2, 3], None, [1, 1, 12]).validate().is_err());
         assert!(skeleton(&bits, 1, &[], None, [1, 1, 12]).validate().is_err());
         assert!(skeleton(&bits, 2, &[1, 2], None, [1, 1, 12]).validate().is_err());
-        assert!(skeleton(&bits, 1, &[1], None, [2, 1, 1]).validate().is_ok());
+        skeleton(&bits, 1, &[1], None, [2, 1, 1]).validate().unwrap();
         assert!(skeleton(&bits, 1, &[1], None, [2, 1, 2]).validate().is_err());
         assert!(skeleton(&bits, 1, &[1], None, [2, 1, 3]).validate().is_err());
         assert!(skeleton(&bits, 1, &[1], None, [3, 1, 1]).validate().is_err());
@@ -285,8 +351,8 @@ mod tests {
             "00010000000000000000000000000000000000000000000000000000000000000000010001100000000000000000000000000001001001000110100111100011110001010",
             1, &[139], None, [1, 1, 12],
         );
-        let made = add_grading_minimal(&mut doc, crate::types::Handle::new(0x78), crate::types::Handle::NULL, &skel, [0.0; 3], None);
-        assert!(made.is_err());
+        let made = add_grading_minimal(&mut doc, Handle::new(0x78), Handle::NULL, &skel, [0.0; 3], None);
+        made.unwrap_err();
     }
 
     /// The pool head is the recorded census constant: the framing-ok
@@ -297,7 +363,7 @@ mod tests {
     #[test]
     fn pool_head_is_the_recorded_constant() {
         let skel = GradingSkeleton::pool();
-        assert!(skel.validate().is_ok());
+        skel.validate().unwrap();
         assert_eq!(skel.head_bits.len(), 137);
         assert_eq!(&skel.head_bits[..4], POOL_HEAD_PREFIX);
         assert_eq!(&skel.head_bits[132..], POOL_HEAD_SUFFIX);
@@ -337,13 +403,13 @@ mod tests {
     fn pool_head_emission_round_trips_bit_exact() {
         let mut doc = CadDocument::new();
         doc.version = crate::types::DxfVersion::AC1032;
-        super::super::support::ensure_civil(&mut doc).unwrap();
+        ensure_civil(&mut doc).unwrap();
         let anchor = [4233.012378452553, 3646.866181775694, 650.6339697023699];
         let made = add_grading_pool_head(&mut doc, anchor, None).unwrap();
         let path = std::env::temp_dir().join(format!("civil-grading-pool-{}.dwg", std::process::id()));
         crate::io::dwg::DwgWriter::write_to_file(&path, &doc).unwrap();
         let back = crate::io::dwg::DwgReader::from_file(&path).unwrap().read().unwrap();
-        let _ = std::fs::remove_file(&path);
+        std::fs::remove_file(&path).unwrap();
         let mut found = 0;
         for e in back.entities() {
             if let crate::entities::EntityType::Extended(x) = e {
@@ -374,8 +440,8 @@ mod tests {
     fn pool_writer_inherits_the_null_reference_gate() {
         let mut doc = CadDocument::new();
         doc.version = crate::types::DxfVersion::AC1032;
-        let made = add_grading_minimal(&mut doc, crate::types::Handle::new(0x78), crate::types::Handle::NULL, &GradingSkeleton::pool(), [0.0; 3], None);
-        assert!(made.is_err());
+        let made = add_grading_minimal(&mut doc, Handle::new(0x78), Handle::NULL, &GradingSkeleton::pool(), [0.0; 3], None);
+        made.unwrap_err();
     }
 
     /// A written grading round-trips, decodes, and its class stream is
@@ -385,15 +451,15 @@ mod tests {
     fn written_grading_round_trips() {
         let mut doc = CadDocument::new();
         doc.version = crate::types::DxfVersion::AC1032;
-        super::super::support::ensure_civil(&mut doc).unwrap();
+        ensure_civil(&mut doc).unwrap();
         let head_bits = "00010000000000000000000000000000000000000000000000000000000000000000010001100000000000000000000000000001001001000110100111100011110001010";
         let skel = skeleton(head_bits, 1, &[139], None, [1, 1, 12]);
         let anchor = [4233.012378452553, 3646.866181775694, 650.6339697023699];
-        let made = add_grading_minimal(&mut doc, crate::types::Handle::NULL, crate::types::Handle::NULL, &skel, anchor, None).unwrap();
+        let made = add_grading_minimal(&mut doc, Handle::NULL, Handle::NULL, &skel, anchor, None).unwrap();
         let path = std::env::temp_dir().join(format!("civil-grading-min-{}.dwg", std::process::id()));
         crate::io::dwg::DwgWriter::write_to_file(&path, &doc).unwrap();
         let back = crate::io::dwg::DwgReader::from_file(&path).unwrap().read().unwrap();
-        let _ = std::fs::remove_file(&path);
+        std::fs::remove_file(&path).unwrap();
         let mut found = 0;
         for e in back.entities() {
             if let crate::entities::EntityType::Extended(x) = e {
@@ -426,11 +492,11 @@ mod tests {
             let bs = |v: i16, b: &mut String| match v {
                 0 => b.push_str("10"),
                 256 => b.push_str("11"),
-                v if v > 0 && v < 256 => b.push_str(&format!("01{v:08b}")),
-                v => {
+                _ if v > 0 && v < 256 => write!(b, "01{v:08b}").unwrap(),
+                _ => {
                     b.push_str("00");
                     for x in v.to_le_bytes() {
-                        b.push_str(&format!("{x:08b}"));
+                        write!(b, "{x:08b}").unwrap();
                     }
                 }
             };
@@ -438,8 +504,8 @@ mod tests {
                 bs(v, &mut b);
             }
             b.push_str("00");
-            for x in crate::classes::civil::parcel_segments::SCHEMA.to_le_bytes() {
-                b.push_str(&format!("{x:08b}"));
+            for x in SCHEMA.to_le_bytes() {
+                write!(b, "{x:08b}").unwrap();
             }
             for v in [80i16, 0x1540, 0xC1C0u16 as i16] {
                 bs(v, &mut b);
@@ -457,26 +523,26 @@ mod tests {
         let bs = |v: i16, b: &mut String| match v {
             0 => b.push_str("10"),
             256 => b.push_str("11"),
-            v if v > 0 && v < 256 => b.push_str(&format!("01{v:08b}")),
-            v => {
+            _ if v > 0 && v < 256 => write!(b, "01{v:08b}").unwrap(),
+            _ => {
                 b.push_str("00");
                 for x in v.to_le_bytes() {
-                    b.push_str(&format!("{x:08b}"));
+                    write!(b, "{x:08b}").unwrap();
                 }
             }
         };
         let bd = |v: f64, b: &mut String| {
             b.push_str("00");
             for x in v.to_le_bytes() {
-                b.push_str(&format!("{x:08b}"));
+                write!(b, "{x:08b}").unwrap();
             }
         };
         for v in [80i16, 256, 0xC76Au16 as i16, 80, 80, 0] {
             bs(v, &mut b);
         }
         b.push_str("00");
-        for x in crate::classes::civil::parcel_segments::SCHEMA.to_le_bytes() {
-            b.push_str(&format!("{x:08b}"));
+        for x in SCHEMA.to_le_bytes() {
+            write!(b, "{x:08b}").unwrap();
         }
         for v in [80i16, 0x1540, 0xC1C0u16 as i16] {
             bs(v, &mut b);

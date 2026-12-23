@@ -109,9 +109,9 @@ fn assert_native_routes(version: DxfVersion) {
         let actual = native_stream::read_native_group(&expected, version);
         assert_eq!(actual, expected, "native layout for {version:?}, {handle}");
         let Some(ObjectType::Associative(object)) = decoded.objects.get_mut(&handle) else {
-            unreachable!()
+            panic!("expected ObjectType::Associative")
         };
-        object.data = AssociativeData::ConstraintGroup(actual);
+        object.data = AssociativeData::ConstraintGroup(Box::new(actual));
     }
     assert_native_coverage(&decoded);
     assert_codec_routes(&source);

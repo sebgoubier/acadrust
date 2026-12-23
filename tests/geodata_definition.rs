@@ -6,11 +6,14 @@
 //! writer must split the same way, so a definition survives DXF and DWG
 //! round trips byte for byte.
 
+#![expect(clippy::string_slice, reason = "a test that cuts a character fails, as an index or an unwrap does")]
+
 use std::io::Cursor;
 
 use acadrust::objects::{GeoData, ObjectType};
 use acadrust::types::{DxfVersion, Vector3};
 use acadrust::{CadDocument, DwgReader, DwgWriter, DxfReader, DxfWriter};
+use std::fmt::Write as _;
 
 const GEO_KEY: &str = "ACAD_GEOGRAPHICDATA";
 /// The longest string AutoCAD reads in one DXF group (R2007 and later).
@@ -23,11 +26,13 @@ fn long_definition() -> String {
          <Dictionary version=\"1.0\" xmlns=\"http://www.osgeo.org/mapguide/coordinatesystem\">\n",
     );
     for i in 0..60 {
-        xml.push_str(&format!(
+        write!(
+            xml,
             "  <ParameterValue>\n\t<OperationParameterId>Paramètre {i}</OperationParameterId>\n    \
              <Value uom=\"degree\">{}</Value>\n  </ParameterValue>\n",
             5.387_638_888_888_89 + f64::from(i)
-        ));
+        )
+        .unwrap();
     }
     xml.push_str("</Dictionary>\n");
     xml
@@ -52,7 +57,7 @@ fn document_with(definition: &str) -> CadDocument {
     geo.coordinate_type = 2;
     geo.design_point = Vector3::new(155_000.0, 463_000.0, 0.0);
     geo.coordinate_system_definition = definition.to_string();
-    doc.objects.insert(handle, ObjectType::GeoData(geo));
+    doc.objects.insert(handle, ObjectType::GeoData(Box::new(geo)));
     if let Some(ObjectType::Dictionary(d)) = doc.objects.get_mut(&dict) {
         d.add_entry(GEO_KEY, handle);
     }
@@ -135,7 +140,7 @@ fn with_chunks(text: &str, chunks: &[String]) -> String {
         out.push(code.to_string());
         out.push(value.to_string());
     }
-    out.join("\r\n") + "\r\n"
+    format!("{}\r\n", out.join("\r\n"))
 }
 
 #[test]
@@ -286,6 +291,7 @@ fn a_version_1_trailing_payload_survives_dwg() {
     ] {
         let mut doc = document_with("");
         doc.version = version;
+        #[expect(clippy::iter_over_hash_type, reason = "each value is changed on its own")]
         for o in doc.objects.values_mut() {
             if let ObjectType::GeoData(g) = o {
                 g.version = 1;

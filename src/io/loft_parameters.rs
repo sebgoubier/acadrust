@@ -107,6 +107,7 @@ pub(super) fn writable_dictionary(
             _ => {}
         }
     }
+    #[expect(clippy::iter_over_hash_type, reason = "each clone goes under its own key")]
     for (source, target) in &remapped {
         if let Some(extension) = document.extension_dictionary_handle(*source) {
             if let Some(extension) = remapped.get(&extension) {
@@ -223,6 +224,7 @@ fn clone_metadata(
             }
         }
         ObjectType::DictionaryVariable(value) => value.owner_handle = owner,
+        #[expect(clippy::unreachable, reason = "the object types are checked at the top of `clone_metadata`")]
         _ => unreachable!(),
     }
     if let Some(child) = extension {

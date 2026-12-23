@@ -326,8 +326,8 @@ impl ExtendedEntity {
             ExtendedEntityData::RemoteText(_) => "RTEXT",
             ExtendedEntityData::GeoPositionMarker(_) => "POSITIONMARKER",
             ExtendedEntityData::CoordinationModel(_) => "COORDINATION_MODEL",
-            ExtendedEntityData::PointCloud(_) => "ACDBPOINTCLOUD",
-            ExtendedEntityData::PointCloudEx(_) => "ACDBPOINTCLOUDEX",
+            ExtendedEntityData::PointCloud(_) => "POINTCLOUD",
+            ExtendedEntityData::PointCloudEx(_) => "POINTCLOUDEX",
             ExtendedEntityData::Proxy(_) => "ACAD_PROXY_ENTITY",
             ExtendedEntityData::OleFrame(_) => "OLEFRAME",
             ExtendedEntityData::LayoutPrintConfig(_) => "LAYOUTPRINTCONFIG",
@@ -346,11 +346,11 @@ impl ExtendedEntity {
 }
 
 impl Entity for ExtendedEntity {
-    fn common(&self) -> &super::EntityCommon {
+    fn common(&self) -> &EntityCommon {
         &self.common
     }
 
-    fn common_mut(&mut self) -> &mut super::EntityCommon {
+    fn common_mut(&mut self) -> &mut EntityCommon {
         &mut self.common
     }
 
@@ -400,7 +400,8 @@ impl Entity for ExtendedEntity {
                 data.ucs_origin = data.ucs_origin + offset;
             }
             ExtendedEntityData::Arch(data) => {
-                let _ = data.translate(&mut self.common.graphic_data, offset);
+                #[expect(clippy::let_underscore_must_use, reason = "an arch entity it cannot move stays unchanged, as `translate` documents")]
+                let _: Result<(), crate::classes::arch::ArchEditError> = data.translate(&mut self.common.graphic_data, offset);
             }
             _ => {}
         }
@@ -495,7 +496,8 @@ impl Entity for ExtendedEntity {
                 data.ucs_z_direction = transform.apply_rotation(data.ucs_z_direction);
             }
             ExtendedEntityData::Arch(data) => {
-                let _ = data.transform_points(&mut self.common.graphic_data, |point| {
+                #[expect(clippy::let_underscore_must_use, reason = "an arch entity it cannot transform stays unchanged, as `transform_points` documents")]
+                let _: Result<(), crate::classes::arch::ArchEditError> = data.transform_points(&mut self.common.graphic_data, |point| {
                     transform.apply(point)
                 });
                 return;

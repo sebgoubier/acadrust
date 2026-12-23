@@ -1,83 +1,25 @@
 //! TIN surfaces built from points (`AECC_TIN_SURFACE`).
 
+use super::label_group_edit::same_record_bits;
 use super::support::*;
+use crate::classes::arch::ArchEntityData;
+use crate::io::dwg::dwg_stream_writers::object_writer::DwgObjectWriter;
 use super::tree::{ensure_surface_tree, KEY_SURFACE_STYLES};
-use crate::entities::EntityCommon;
+use crate::entities::{EntityCommon, EntityType, ExtendedEntityData};
 use crate::error::DxfError;
 use crate::io::dwg::dwg_stream_writers::DwgMergedWriter;
 use crate::classes::civil::tin::AUTO_REBUILD;
-use crate::classes::civil::{TinBreaklineType, TinDefinition, TinOperation};
+use crate::classes::civil::{TinBoundaryType, TinBreaklineType, TinCrossingElevation, TinDefinition, TinLines, TinOperation};
 use crate::types::{Handle, Vector2, Vector3};
 use crate::CadDocument;
+pub use super::engine::Triangulation;
+use super::engine::engine;
 
 /// How far the four bounding corners lie outside the points' extents.
-const CORNER_MARGIN: f64 = 100.0;
+pub(super) const CORNER_MARGIN: f64 = 100.0;
 /// Flags of a bounding corner and of a surface point.
 const CORNER: u32 = 0x8440;
 const POINT: u32 = 0x80;
-
-/// A triangulation as the surface stores it: the four bounding corners
-/// first, then the points; counter-clockwise triangles with the triangle
-/// across the edge that starts at each vertex (-1 on the outside), the
-/// triangles that use a corner hidden.
-pub(super) struct Triangulation {
-    pub vertices: Vec<Vector3>,
-    pub triangles: Vec<[usize; 3]>,
-}
-
-/// `true` when `p` is inside the circle through the counter-clockwise
-/// triangle `a, b, c`.
-fn in_circle(a: Vector3, b: Vector3, c: Vector3, p: Vector3) -> bool {
-    let (ax, ay, bx, by, cx, cy) = (a.x - p.x, a.y - p.y, b.x - p.x, b.y - p.y, c.x - p.x, c.y - p.y);
-    let det = (ax * ax + ay * ay) * (bx * cy - cx * by) - (bx * bx + by * by) * (ax * cy - cx * ay) + (cx * cx + cy * cy) * (ax * by - bx * ay);
-    det > 0.0
-}
-
-/// Delaunay triangulation of `points` (distinct in plan) inside a rectangle
-/// of four corners `CORNER_MARGIN` outside the extents of `extent`, which
-/// holds `points` (Bowyer-Watson).
-// ponytail: quadratic insertion (every triangle is tested per point); a
-// spatial index when surfaces of many thousand points are written.
-pub(super) fn triangulate_in(extent: &[Vector3], points: &[Vector3]) -> Triangulation {
-    let (mut lo, mut hi) = (extent[0], extent[0]);
-    for p in extent {
-        lo = Vector3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
-        hi = Vector3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
-    }
-    let m = CORNER_MARGIN;
-    let corner = |x: f64, y: f64| {
-        // A corner's elevation is the nearest point's.
-        let near = extent.iter().min_by(|a, b| ((a.x - x).powi(2) + (a.y - y).powi(2)).total_cmp(&((b.x - x).powi(2) + (b.y - y).powi(2)))).unwrap();
-        Vector3::new(x, y, near.z)
-    };
-    let mut vertices = vec![corner(lo.x - m, lo.y - m), corner(hi.x + m, lo.y - m), corner(hi.x + m, hi.y + m), corner(lo.x - m, hi.y + m)];
-    let mut triangles: Vec<[usize; 3]> = vec![[0, 1, 2], [0, 2, 3]];
-    for p in points {
-        let i = vertices.len();
-        vertices.push(*p);
-        let bad: Vec<usize> = (0..triangles.len()).filter(|t| {
-            let [a, b, c] = triangles[*t];
-            in_circle(vertices[a], vertices[b], vertices[c], *p)
-        }).collect();
-        // The cavity's boundary: edges of exactly one bad triangle.
-        let mut edges: Vec<(usize, usize)> = Vec::new();
-        for t in &bad {
-            let [a, b, c] = triangles[*t];
-            for e in [(a, b), (b, c), (c, a)] {
-                if let Some(k) = edges.iter().position(|f| *f == (e.1, e.0)) {
-                    edges.remove(k);
-                } else {
-                    edges.push(e);
-                }
-            }
-        }
-        for t in bad.iter().rev() {
-            triangles.swap_remove(*t);
-        }
-        triangles.extend(edges.into_iter().map(|(a, b)| [a, b, i]));
-    }
-    Triangulation { vertices, triangles }
-}
 
 impl Triangulation {
     /// The triangulation of a surface with no data: the four bounding
@@ -138,6 +80,21 @@ pub fn command_surface_style(doc: &CadDocument, command: &str) -> Option<Handle>
     }
 }
 
+/// The object layer the drawing's settings give a class of objects
+/// (`AeccDbSurfaceTin`, `AeccDbSurfaceGrid`, ...): the first layer name of
+/// the class node (`AECC_CLASS_NODE`, texts: the class, the layer between
+/// empty texts, the label layer, the class again). `None` when the
+/// drawing has no node for the class.
+pub fn object_layer(doc: &CadDocument, class: &str) -> Option<String> {
+    doc.objects.values().find_map(|o| match o {
+        crate::objects::ObjectType::Arch(a) if a.dxf_name == "AECC_CLASS_NODE" => {
+            let texts = a.decode().strings;
+            (texts.first().map(String::as_str) == Some(class)).then(|| texts.into_iter().skip(1).find(|t| !t.is_empty() && t != class))?
+        }
+        _ => None,
+    })
+}
+
 /// What a new surface shows besides its geometry.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SurfaceProperties {
@@ -176,8 +133,10 @@ fn new_guid(seed: u64) -> [u8; 16] {
 /// 8 + 32 x count, RC 2 + 8 x count, RC 4 with a boundary else 2, RC 0x81
 /// with contours else 0x80), 2 bits (00 with contours), BL 0, BS 0x800C
 /// and B holding the breakline count + 1, the definitions, BL 0 (four-byte
-/// form), BL options, 2 bits.
-fn write_definitions(w: &mut DwgMergedWriter, definitions: &[TinDefinition], auto_rebuild: bool, seed: u64) {
+/// form), BL options, 2 bits. `rebuilt` writes the operations the way the
+/// application does after the rebuild it runs on every edit (see
+/// [`write_operation`]).
+pub(super) fn write_definitions(w: &mut DwgMergedWriter, definitions: &[TinDefinition], auto_rebuild: bool, seed: u64, rebuilt: bool) {
     let n = definitions.len() as u32;
     let contours = definitions.iter().any(|d| matches!(d.operation, TinOperation::Contours(_)));
     let boundary = definitions.iter().any(|d| matches!(d.operation, TinOperation::Boundary { .. }));
@@ -191,12 +150,22 @@ fn write_definitions(w: &mut DwgMergedWriter, definitions: &[TinDefinition], aut
     w.write_bytes(&(0x800C_u16 | ((breaklines >> 1) << 8)).to_le_bytes());
     w.write_bit(breaklines & 1 == 1);
     for (k, d) in definitions.iter().enumerate() {
-        write_operation(w, &d.operation, new_guid(seed ^ ((k as u64 + 1) << 32)));
+        // A caller's own id is kept, so a surface built twice writes the same record.
+        let guid = if d.id == [0; 16] { new_guid(seed ^ ((k as u64 + 1) << 32)) } else { d.id };
+        write_operation(w, &d.operation, guid, rebuilt);
     }
     w.write_2bits(0);
     w.write_raw_long(0);
     w.write_bit_long(0xAC15_0A00_u32 as i32 | if auto_rebuild { AUTO_REBUILD } else { 0 });
     bits(w, "00");
+}
+
+fn write_raw_vertices(w: &mut DwgMergedWriter, vertices: &[Vector2]) {
+    w.write_bit_long(vertices.len() as i32);
+    for v in vertices {
+        w.write_raw_double(v.x);
+        w.write_raw_double(v.y);
+    }
 }
 
 fn write_points(w: &mut DwgMergedWriter, points: &[Vector3]) {
@@ -208,11 +177,15 @@ fn write_points(w: &mut DwgMergedWriter, points: &[Vector3]) {
     }
 }
 
-/// `BL kind, BL flags (9; 4 from objects, 2 proximity), BL 16, GUID, BL k`
-/// and the kind's data (see `tin::read_operation`).
-fn write_operation(w: &mut DwgMergedWriter, operation: &TinOperation, guid: [u8; 16]) {
+/// `BL kind, BL flags (9; 4 for other object-backed operations, 2 proximity), BL 16, GUID, BL k`
+/// and the kind's data (see `tin::read_operation`). `rebuilt` writes the
+/// flags the application records after the rebuild it runs on an edit:
+/// every operation then keeps 0x04 clear with its source linked (a
+/// captured boundary edit keeps flags 9; with 0x04 set the same stored
+/// mesh opens as out of date).
+fn write_operation(w: &mut DwgMergedWriter, operation: &TinOperation, guid: [u8; 16], rebuilt: bool) {
     let lines = match operation {
-        TinOperation::Breaklines(_, l) | TinOperation::Contours(l) | TinOperation::Boundary { lines: l, .. } => Some(l),
+        TinOperation::Breaklines(_, l) | TinOperation::Contours(l) | TinOperation::Boundary { lines: l, .. } | TinOperation::WallBreaklines { lines: l, .. } => Some(l),
         _ => None,
     };
     let kind = match operation {
@@ -231,7 +204,13 @@ fn write_operation(w: &mut DwgMergedWriter, operation: &TinOperation, guid: [u8;
         TinOperation::DeleteLine(_) => 23,
         TinOperation::Import { .. } => 33,
         TinOperation::Transform(_) => 34,
-        TinOperation::Polygon(_) => 35,
+        TinOperation::DeleteLines(_) => 35,
+        TinOperation::DeleteVertices(_) => 36,
+        TinOperation::VerticesElevation { .. } => 37,
+        TinOperation::WallBreaklines { .. } => 16,
+        TinOperation::Faces { .. } => 42,
+        TinOperation::Smooth { .. } => 11,
+        TinOperation::TinDemFile { .. } => 28,
         TinOperation::Kind40(_) => 40,
         TinOperation::PasteSurface => 12,
         TinOperation::DrawingObjects { .. } => 31,
@@ -241,12 +220,20 @@ fn write_operation(w: &mut DwgMergedWriter, operation: &TinOperation, guid: [u8;
         TinOperation::MinimizeFlatAreas { .. } => 25,
         TinOperation::GradingGroup => 29,
         TinOperation::Simplify { .. } => 43,
+        TinOperation::TinVolume { .. } => 6,
+        TinOperation::GridVolume { .. } => 3,
+        TinOperation::DemFile { .. } => 7,
     };
     let k = lines.map_or(0, |l| l.objects as i32 + l.polylines.len() as i32);
-    let from_objects = lines.is_some_and(|l| l.objects > 0);
+    // Civil's rebuilt Standard operations leave 0x04 clear even when the
+    // source remains linked. Setting it opens the computed mesh as out of date.
+    let object_flag = !rebuilt
+        && lines.is_some_and(|l| l.objects > 0)
+        && !matches!(operation, TinOperation::Breaklines(TinBreaklineType::Standard, _));
     let proximity = matches!(operation, TinOperation::Breaklines(TinBreaklineType::Proximity, _));
+    let delta = matches!(operation, TinOperation::VerticesElevation { delta: true, .. });
     w.write_bit_long(kind);
-    w.write_bit_long(9 | if from_objects { 4 } else { 0 } | if proximity { 2 } else { 0 });
+    w.write_bit_long(9 | if object_flag { 4 } else { 0 } | if proximity { 2 } else { 0 } | if delta { 0x20 } else { 0 });
     w.write_bit_long(16);
     w.write_bytes(&guid);
     w.write_bit_long(k);
@@ -301,12 +288,37 @@ fn write_operation(w: &mut DwgMergedWriter, operation: &TinOperation, guid: [u8;
             w.write_bit_long(*file_time as i32);
             bits(w, &format!("{:03b}", options & 7));
         }
-        TinOperation::Polygon(p) => {
-            w.write_bit_long(p.len() as i32);
-            for v in p {
-                w.write_raw_double(v.x);
-                w.write_raw_double(v.y);
+        TinOperation::DeleteLines(p) | TinOperation::DeleteVertices(p) => write_raw_vertices(w, p),
+        TinOperation::VerticesElevation { vertices, elevation, .. } => {
+            write_raw_vertices(w, vertices);
+            w.write_bit_double(*elevation);
+        }
+        TinOperation::WallBreaklines { stored, elevations, .. } => {
+            for v in stored {
+                w.write_bit_long(*v);
             }
+            w.write_bit_long(elevations.len() as i32);
+            for e in elevations {
+                w.write_bit_double(*e);
+            }
+        }
+        TinOperation::Faces { object_type, maintain_edges, points, edges } => {
+            w.write_bit_long(*object_type);
+            w.write_bit_long(i32::from(*maintain_edges));
+            write_points(w, points);
+            w.write_bit_long(edges.len() as i32);
+            for [a, b] in edges {
+                w.write_bit_long(*a);
+                w.write_bit_long(*b);
+            }
+        }
+        TinOperation::Smooth { a, c, nugget, options, samples, points } => {
+            w.write_bit_double(*a);
+            w.write_bit_double(*c);
+            w.write_bit_double(*nugget);
+            w.write_bit_long(*options);
+            write_points(w, samples);
+            write_points(w, points);
         }
         TinOperation::Transform(m) => {
             for v in m {
@@ -338,6 +350,24 @@ fn write_operation(w: &mut DwgMergedWriter, operation: &TinOperation, guid: [u8;
             w.write_bit_long(*region);
             w.write_bit_long(*removed);
         }
+        TinOperation::TinVolume { cut_factor, fill_factor } => {
+            w.write_bit_double(*cut_factor);
+            w.write_bit_double(*fill_factor);
+        }
+        TinOperation::GridVolume { cut_factor, fill_factor, spacing, stored, orientation } => {
+            for v in [*cut_factor, *fill_factor, spacing.x, spacing.y, stored[0], stored[1], *orientation] {
+                w.write_bit_double(v);
+            }
+        }
+        TinOperation::DemFile { file_time, stored, options } | TinOperation::TinDemFile { file_time, stored, options } => {
+            w.write_bit_long((file_time >> 32) as i32);
+            w.write_bit_long(*file_time as i32);
+            if let Some(v) = stored {
+                w.write_raw_long(*v as i32);
+                w.write_raw_long((v >> 32) as i32);
+            }
+            bits(w, &format!("{:03b}", options & 7));
+        }
         TinOperation::PointGroup | TinOperation::PasteSurface | TinOperation::GradingGroup | TinOperation::Breaklines(..) => {}
     }
 }
@@ -363,8 +393,12 @@ fn write_operation(w: &mut DwgMergedWriter, operation: &TinOperation, guid: [u8;
 ///   hard pointer 0, style
 /// texts: "", "", the definitions' names, name, "", ""
 /// ```
-#[allow(clippy::too_many_arguments)]
-pub(super) fn write_surface(doc: &mut CadDocument, common: EntityCommon, name: &str, description: &str, definitions: &[TinDefinition], auto_rebuild: bool, tin: &Triangulation, hidden: &[bool], snapshot: Option<(&Triangulation, &[bool])>, style: u64) -> Result<Handle, DxfError> {
+///
+/// `rebuilt` writes the
+/// definitions' operation flags the way the application records them
+/// after the rebuild it runs on an edit (see [`write_operation`]).
+#[expect(clippy::too_many_arguments, reason = "one argument per field of the record it writes")]
+pub(super) fn write_surface(doc: &mut CadDocument, common: EntityCommon, name: &str, description: &str, definitions: &[TinDefinition], auto_rebuild: bool, tin: &Triangulation, hidden: &[bool], snapshot: Option<(&Triangulation, &[bool])>, style: u64, rebuilt: bool) -> Result<Handle, DxfError> {
     let byte = |w: &mut DwgMergedWriter, v: u8| bits(w, &format!("{v:08b}"));
     let seed = common.handle.value() ^ tin.vertices.len() as u64;
     let triangulation = |w: &mut DwgMergedWriter, tin: &Triangulation, hidden: &[bool]| {
@@ -443,7 +477,7 @@ pub(super) fn write_surface(doc: &mut CadDocument, common: EntityCommon, name: &
             }
             byte(w, 1);
             bits(w, "01000");
-            write_definitions(w, definitions, auto_rebuild, seed);
+            write_definitions(w, definitions, auto_rebuild, seed, rebuilt);
             w.write_raw_long(-1);
             w.write_bytes(&[0xA2, 0x04, 2, 0, 0, 0x3C, 0x2A]);
             w.write_bytes(b"MMS01");
@@ -467,12 +501,13 @@ pub(super) fn write_surface(doc: &mut CadDocument, common: EntityCommon, name: &
 
 /// The geometry a definition's sources bring in, for the triangulation:
 /// a point group's points (from the drawing's COGO points), the vertices of
-/// the lines, 2D and 3D polylines lines come from. Pasted surfaces,
-/// point files and corridor surfaces bring none (the application adds
-/// them when it rebuilds the surface).
-fn with_source_geometry(doc: &CadDocument, definitions: &[TinDefinition]) -> Result<Vec<TinDefinition>, DxfError> {
-    use crate::entities::EntityType;
-    let shape = |h: u64| -> Result<Vec<Vector3>, DxfError> {
+/// the lines, 2D and 3D polylines and feature lines lines come from (a
+/// feature line's arcs tessellated to the operation's mid-ordinate
+/// distance). Point files and corridor surfaces bring none (the
+/// application adds them when it rebuilds the surface); pasted surfaces
+/// are read by `add_surface`.
+pub(super) fn with_source_geometry(doc: &CadDocument, definitions: &[TinDefinition]) -> Result<Vec<TinDefinition>, DxfError> {
+    let shape = |h: u64, mid_ordinate: f64| -> Result<Vec<Vector3>, DxfError> {
         match doc.get_entity(Handle::new(h)) {
             Some(EntityType::Line(l)) => Ok(vec![l.start, l.end]),
             Some(EntityType::LwPolyline(p)) => {
@@ -489,7 +524,9 @@ fn with_source_geometry(doc: &CadDocument, definitions: &[TinDefinition]) -> Res
                 }
                 Ok(v)
             }
-            _ => Err(invalid("a line source is not a line, a polyline or a 3D polyline")),
+            _ => super::site::feature_line_vertices(doc, Handle::new(h))
+                .map(|v| feature_line_points(&v, mid_ordinate).into_iter().map(|p| Vector3::new(feature_line_plan(p.x), feature_line_plan(p.y), p.z)).collect())
+                .ok_or_else(|| invalid("a line source is not a line, a polyline, a 3D polyline or a feature line")),
         }
     };
     let points = super::points::cogo_points(doc);
@@ -502,9 +539,10 @@ fn with_source_geometry(doc: &CadDocument, definitions: &[TinDefinition]) -> Res
                     let numbers = object(doc, Handle::new(d.sources[0])).map(|g| g.point_group_numbers()).ok_or_else(|| invalid("a point group source is not a point group"))?;
                     d.operation = TinOperation::AddPoints(numbers.iter().filter_map(|n| points.iter().find(|p| p.number == *n)).map(|p| p.position).collect());
                 }
+                // Civil 3D 2027 adds linked sources in the listed order (acadrust#979).
                 TinOperation::Breaklines(_, l) | TinOperation::Contours(l) | TinOperation::Boundary { lines: l, .. } => {
                     for h in &d.sources {
-                        l.polylines.push(shape(*h)?);
+                        l.polylines.push(shape(*h, l.mid_ordinate)?);
                     }
                 }
                 _ => {}
@@ -512,6 +550,50 @@ fn with_source_geometry(doc: &CadDocument, definitions: &[TinDefinition]) -> Res
             Ok(d)
         })
         .collect()
+}
+
+/// A feature line's plan coordinate as Civil 3D 2027 hands it to the
+/// triangulation: rounded to the binary64 grid of a value biased by
+/// 3 * 2^20 (2^-31 ft near zero, 2^-30 ft at 1,500,000 ft), which predicts
+/// every measured coordinate in acadrust#979. Polyline sources keep theirs.
+fn feature_line_plan(value: f64) -> f64 {
+    (value + 3_145_728.0) - 3_145_728.0
+}
+
+/// A feature line's points: its PIs and elevation points, each arc
+/// (a nonzero bulge) split so no chord strays more than `mid_ordinate`
+/// from the arc, the elevation interpolated along the arc.
+fn feature_line_points(vertices: &[super::site::FeatureLineVertex], mid_ordinate: f64) -> Vec<Vector3> {
+    let mut out = Vec::new();
+    for (i, v) in vertices.iter().enumerate() {
+        out.push(v.point);
+        let Some(next) = vertices.get(i + 1) else { break };
+        let (a, b) = (v.point, next.point);
+        let chord = ((b.x - a.x).powi(2) + (b.y - a.y).powi(2)).sqrt();
+        if v.bulge == 0.0 || chord == 0.0 {
+            continue;
+        }
+        let angle = 4.0 * v.bulge.atan();
+        let radius = chord / (2.0 * (angle / 2.0).sin()).abs();
+        let step = if mid_ordinate > 0.0 && mid_ordinate < radius { 2.0 * (1.0 - mid_ordinate / radius).acos() } else { std::f64::consts::FRAC_PI_2 };
+        let sweep = angle.abs();
+        let n = (sweep / step).ceil() as usize;
+        // Centre: the chord midpoint moved along the chord's left normal.
+        let (mx, my) = ((a.x + b.x) / 2.0, (a.y + b.y) / 2.0);
+        let offset = chord / 2.0 / (angle / 2.0).tan();
+        let (cx, cy) = (mx - (b.y - a.y) / chord * offset, my + (b.x - a.x) / chord * offset);
+        let start = (a.y - cy).atan2(a.x - cx);
+        for k in 1..n {
+            // Civil takes full mid-ordinate steps and leaves the remainder to the endpoint.
+            let t = k as f64 * step / sweep;
+            if t >= 1.0 {
+                break;
+            }
+            let theta = start + angle * t;
+            out.push(Vector3::new(cx + radius * theta.cos(), cy + radius * theta.sin(), a.z + (b.z - a.z) * t));
+        }
+    }
+    out
 }
 
 /// Adds a TIN surface triangulated from `points` (three or more, distinct
@@ -549,11 +631,17 @@ pub fn add_empty_tin_surface(doc: &mut CadDocument, name: &str, layer: Option<&s
     add_tin_surface_with(doc, name, &[], false, layer)
 }
 
-/// Adds a TIN surface built from `definitions` in order (each one's `id`
-/// is replaced by a new one; texts and sources are written as given),
+/// Adds a TIN surface built from `definitions` in order (an all-zero `id`
+/// gets a new one, any other is written as given, as are texts and sources),
 /// rebuilding itself on a source change when `auto_rebuild`. The stored
 /// triangulation applies the definitions in order (`tin_build`), with the
-/// geometry of their sources read from the drawing.
+/// geometry of their sources read from the drawing. A paste definition
+/// ([`TinOperation::PasteSurface`]; its text the pasted surface's name, its
+/// source the surface) replaces the surface built so far wherever the
+/// pasted surface has drawn triangles, keeps it elsewhere, and meets it
+/// with a 1 mm wall outside the pasted edge (keep new, as
+/// [`MergeKeep::Last`][super::merge::MergeKeep::Last]); the pasted
+/// surface is read as it is in the drawing now.
 pub fn add_tin_surface_with(doc: &mut CadDocument, name: &str, definitions: &[TinDefinition], auto_rebuild: bool, layer: Option<&str>) -> Result<Handle, DxfError> {
     add_tin_surface_with_hidden(doc, name, definitions, auto_rebuild, layer, &[])
 }
@@ -599,7 +687,7 @@ fn mark_hidden(tin: &mut Triangulation, hidden: &mut [bool], tris: &[[Vector3; 3
 /// engine's triangulation adds over the imported data's own face list.
 pub fn add_tin_surface_with_hidden(doc: &mut CadDocument, name: &str, definitions: &[TinDefinition], auto_rebuild: bool, layer: Option<&str>, hidden_tris: &[[Vector3; 3]]) -> Result<Handle, DxfError> {
     let props = SurfaceProperties { name: name.into(), layer: layer.map(String::from), ..SurfaceProperties::default() };
-    add_surface(doc, &props, definitions, auto_rebuild, hidden_tris)
+    add_surface(doc, &props, definitions, auto_rebuild, hidden_tris, TinCrossingElevation::UseNone)
 }
 
 /// Adds a TIN surface built from `definitions` (as
@@ -607,16 +695,248 @@ pub fn add_tin_surface_with_hidden(doc: &mut CadDocument, name: &str, definition
 /// of `props`. Without definitions it is the empty surface's shell (see
 /// [`add_empty_tin_surface`]).
 pub fn add_tin_surface_with_properties(doc: &mut CadDocument, props: &SurfaceProperties, definitions: &[TinDefinition], auto_rebuild: bool) -> Result<Handle, DxfError> {
-    add_surface(doc, props, definitions, auto_rebuild, &[])
+    add_surface(doc, props, definitions, auto_rebuild, &[], TinCrossingElevation::UseNone)
 }
 
-/// Adds a static TIN surface that keeps a copy of `source`'s
-/// triangulation: one snapshot definition (kind 40, value 0) whose
-/// snapshot and the surface's own triangulation are both the copy, as the
-/// application writes a surface extracted from a corridor surface. The
-/// copy keeps every vertex and every triangle not deleted, the hidden ones
-/// hidden; `source` needs its four bounding corners and a triangle.
-pub fn add_tin_surface_copy(doc: &mut CadDocument, props: &SurfaceProperties, source: &crate::classes::civil::TinSurface) -> Result<Handle, DxfError> {
+/// [`add_tin_surface_with_properties`] with breaklines that cross an
+/// earlier breakline built under `crossing` (opt-in; the other builders
+/// use `UseNone`). Only the stored triangulation follows it: the
+/// surface's own build option is not written, so a rebuild in the
+/// application applies the drawing's setting.
+pub fn add_tin_surface_with_crossing(doc: &mut CadDocument, props: &SurfaceProperties, definitions: &[TinDefinition], auto_rebuild: bool, crossing: TinCrossingElevation) -> Result<Handle, DxfError> {
+    add_surface(doc, props, definitions, auto_rebuild, &[], crossing)
+}
+
+/// Appends a boundary to the definitions of `surface`, a TIN surface
+/// this crate can read and rewrite (the application's surface-editor
+/// edit, which adds the boundary operation and rebuilds the stored mesh).
+/// The boundary runs along `lines` — closed lines, 2D/3D polylines or
+/// feature lines already in the drawing, which the definition links as
+/// its sources (the application's recorded form: the operation holds no
+/// polyline of its own) — of `boundary_type`, cutting the triangles it
+/// crosses instead of dropping them when `non_destructive`. `name` is the
+/// definition's name, `mid_ordinate` tessellates arcs (the application's
+/// default 1.0). The record keeps its handle, name, description, style,
+/// layer, identifier, the definitions before it (identifiers included)
+/// and its auto-rebuild flag; the stored mesh is rebuilt the way the
+/// application rebuilds it.
+///
+/// Refused, with nothing changed: the surface is not a TIN surface; its
+/// definitions do not read (a surface without a definitions block, the
+/// application's shell, is not updated); its definitions head is one of
+/// the two alternate counts (a rewrite would re-lay the record); it holds 31 definitions already; a `lines`
+/// entity is not a line, polyline, 3D polyline or feature line; another
+/// definition's sources no longer resolve; or the resulting surface
+/// cannot be built (fewer than three points, or a boundary that leaves
+/// nothing).
+pub fn add_tin_surface_boundary(doc: &mut CadDocument, surface: Handle, boundary_type: TinBoundaryType, non_destructive: bool, lines: &[Handle], mid_ordinate: f64, name: &str) -> Result<(), DxfError> {
+    if lines.is_empty() {
+        return Err(invalid("a boundary needs a line, polyline or feature line to run along"));
+    }
+    if !mid_ordinate.is_finite() || mid_ordinate < 0.0 {
+        return Err(invalid("a boundary needs a finite, non-negative mid-ordinate distance"));
+    }
+    if name.is_empty() {
+        return Err(invalid("a boundary needs a name"));
+    }
+    let held = TinLines { objects: lines.len() as u32, polylines: Vec::new(), mid_ordinate, maximum_distance: 0.0, weeding_distance: 0.0, weeding_angle: 0.0 };
+    let sources = lines.iter().map(|h| h.value()).collect();
+    update_tin_surface(doc, surface, TinOperation::Boundary { boundary_type, non_destructive, lines: held }, vec![name.to_string()], sources, &[])
+}
+
+/// Appends breaklines to the definitions of `surface` (the application's
+/// surface-editor edit). The breaklines run along `lines` — lines, 2D/3D
+/// polylines or feature lines already in the drawing, linked as the
+/// definition's sources — of `kind`, with `mid_ordinate` tessellating
+/// arcs and, for [`TinBreaklineType::Standard`], `maximum_distance`
+/// supplementing and `weeding_distance`/`weeding_angle` weeding stations
+/// (all 0.0 when off, the application's defaults for an edit). `name` is
+/// the definition's name. The record keeps its handle, name, description,
+/// style, layer, identifier, the definitions before it (identifiers
+/// included) and its auto-rebuild flag; the stored mesh is rebuilt.
+///
+/// Refused under the conditions of [`add_tin_surface_boundary`], and when
+/// `name` is empty or an option is not finite and non-negative.
+pub fn add_tin_surface_breakline(doc: &mut CadDocument, surface: Handle, kind: TinBreaklineType, lines: &[Handle], mid_ordinate: f64, maximum_distance: f64, weeding_distance: f64, weeding_angle: f64, name: &str) -> Result<(), DxfError> {
+    if lines.is_empty() {
+        return Err(invalid("a breakline needs a line, polyline or feature line to run along"));
+    }
+    if name.is_empty() {
+        return Err(invalid("a breakline needs a name"));
+    }
+    for (label, value) in [("mid-ordinate", mid_ordinate), ("maximum distance", maximum_distance), ("weeding distance", weeding_distance), ("weeding angle", weeding_angle)] {
+        if !value.is_finite() || value < 0.0 {
+            return Err(invalid(&format!("a breakline needs a finite, non-negative {label}")));
+        }
+    }
+    let held = TinLines { objects: lines.len() as u32, polylines: Vec::new(), mid_ordinate, maximum_distance, weeding_distance, weeding_angle };
+    let sources = lines.iter().map(|h| h.value()).collect();
+    update_tin_surface(doc, surface, TinOperation::Breaklines(kind, held), vec![name.to_string()], sources, &[])
+}
+
+/// Appends a point file to the definitions of `surface` (the application's
+/// surface-editor edit). `path` is the point file's path (the
+/// definition's text), `format` the drawing's point-file format object
+/// (the definition's source), `file_time` the file's date as a FILETIME
+/// (the application records it with the operation), `options` the three
+/// stored bits (use adjusted elevations, transform the coordinates,
+/// expand the coordinate data). `points` are the file's parsed points:
+/// the operation stores only the file reference, but the stored mesh is
+/// rebuilt and needs them — the application adds them when it rebuilds
+/// the surface (this crate cannot read the file).
+///
+/// Refused under the conditions of [`add_tin_surface_boundary`], when
+/// `options` exceeds the three stored bits, `path` is empty, `format` is
+/// not an object of the drawing, or `points` is empty (the application's
+/// rebuilt mesh carries the file's points).
+pub fn add_tin_surface_point_file(doc: &mut CadDocument, surface: Handle, path: &str, format: Handle, points: &[Vector3], file_time: u64, options: u8) -> Result<(), DxfError> {
+    if path.is_empty() {
+        return Err(invalid("a point file needs its path"));
+    }
+    if options > 7 {
+        return Err(invalid("a point file keeps three option bits"));
+    }
+    if points.is_empty() {
+        return Err(invalid("a point file needs its parsed points for the rebuilt mesh"));
+    }
+    if object(doc, format).is_none() {
+        return Err(invalid("the point file's format is not an object of the drawing"));
+    }
+    update_tin_surface(doc, surface, TinOperation::PointFile { file_time, options }, vec![path.to_string()], vec![format.value()], points)
+}
+
+/// Appends an edit to the definitions of `surface` (the application's
+/// surface-editor edits: add, delete or move a point, set a point's
+/// elevation, swap an edge, add or delete a line, raise or lower the
+/// whole surface) and rebuilds the stored mesh. The record keeps what
+/// [`add_tin_surface_breakline`] keeps.
+///
+/// Refused under the conditions of [`add_tin_surface_boundary`], when
+/// `operation` is not one of those edits or has a coordinate that is not
+/// finite, and when a definition after the surface's snapshot keeps its
+/// geometry outside the drawing (an import, a file ...): the rebuild would
+/// lose the triangles it stands for. A snapshot (a surface of given
+/// triangles, an import) is the start of the rebuild, as in the
+/// application: the edits after it apply to its stored triangles.
+pub fn add_tin_surface_edit(doc: &mut CadDocument, surface: Handle, operation: TinOperation) -> Result<(), DxfError> {
+    let finite2 = |p: &Vector2| p.x.is_finite() && p.y.is_finite();
+    let finite3 = |p: &Vector3| p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
+    let valid = match &operation {
+        TinOperation::AddVertex(p) | TinOperation::VertexElevation(p) => finite3(p),
+        TinOperation::DeleteVertex(p) | TinOperation::SwapEdge(p) | TinOperation::DeleteLine(p) => finite2(p),
+        TinOperation::MoveVertex { from, to } => finite2(from) && finite2(to),
+        TinOperation::AddLine(a, b) => finite2(a) && finite2(b),
+        TinOperation::Raise(d) => d.is_finite(),
+        _ => return Err(invalid("not a surface edit")),
+    };
+    if !valid {
+        return Err(invalid("a surface edit needs finite coordinates"));
+    }
+    let kept = match doc.get_entity(surface) {
+        Some(EntityType::Extended(x)) => match &x.data {
+            ExtendedEntityData::Arch(a) => a.tin_definitions().map(|(defs, _)| {
+                let after = defs.iter().rposition(|d| matches!(d.operation, TinOperation::Kind40(_))).map_or(0, |k| k + 1);
+                defs[after..].iter().all(|d| super::paste::rebuildable(&d.operation))
+            }),
+            _ => None,
+        },
+        _ => None,
+    };
+    if kept == Some(false) {
+        return Err(invalid("the surface is built from data the drawing does not hold (an import, a file or stored triangles), so it cannot be rebuilt with an edit"));
+    }
+    update_tin_surface(doc, surface, operation, Vec::new(), Vec::new(), &[])
+}
+
+/// The surface-editor edit both writers share: reads the surface's
+/// definitions, appends `operation` (with `texts` and `sources`), rebuilds
+/// the stored mesh — with `build_points` added to the build only (a point
+/// file's points; the recorded operation stays file-backed) — and rewrites
+/// the record in place, keeping its handle, common fields, name,
+/// description, style, identifier and the definitions before it.
+fn update_tin_surface(doc: &mut CadDocument, surface: Handle, operation: TinOperation, texts: Vec<String>, sources: Vec<u64>, build_points: &[Vector3]) -> Result<(), DxfError> {
+    let (common, style, name, description, auto_rebuild, form, mut definitions, base) = {
+        let Some(EntityType::Extended(entity)) = doc.get_entity(surface) else {
+            return Err(invalid("surface not found"));
+        };
+        let ExtendedEntityData::Arch(a) = &entity.data else {
+            return Err(invalid("not a TIN surface"));
+        };
+        if a.dxf_name != "AECC_TIN_SURFACE" {
+            return Err(invalid("not a TIN surface"));
+        }
+        let Some((form, _, auto_rebuild, definitions)) = a.tin_definitions_of() else {
+            return Err(invalid("the surface's definitions do not read; a surface without a definitions block is not updated"));
+        };
+        let refs = a.typed_handles();
+        let Some(style) = refs.last().map(|r| r.0) else {
+            return Err(invalid("the surface's references do not read"));
+        };
+        let strings = a.decode().strings;
+        let (Some(name), Some(description)) = (strings.get(strings.len().wrapping_sub(3)), strings.get(strings.len().wrapping_sub(2))) else {
+            return Err(invalid("the surface's name does not read"));
+        };
+        // The stored snapshot starts the rebuild when the definitions
+        // before it bring nothing this crate can rebuild (given triangles,
+        // an import).
+        let base = match definitions.iter().rposition(|d| matches!(d.operation, TinOperation::Kind40(_))) {
+            Some(k) if k == 0 || !definitions[..k].iter().all(|d| super::paste::rebuildable(&d.operation)) => {
+                let stored = a.tin_snapshot().ok_or_else(|| invalid("the surface's snapshot does not read"))?;
+                Some((k, stored))
+            }
+            _ => None,
+        };
+        (entity.common.clone(), style, name.clone(), description.clone(), auto_rebuild, form, definitions, base)
+    };
+    if form != super::super::tin::DefinitionsForm::Counted {
+        return Err(invalid("only a surface whose definitions head is in the counted form is updated; the alternate counts would re-lay the record"));
+    }
+    let ranges = super::elevation_ranges::kept_ranges(doc, surface);
+    definitions.push(TinDefinition { operation, id: [0; 16], texts, sources });
+    // A point file's points build but stay out of the recorded operation.
+    let built = if build_points.is_empty() {
+        definitions.clone()
+    } else {
+        let mut with_points = definitions.clone();
+        if let Some(last) = with_points.last_mut() {
+            last.operation = TinOperation::AddPoints(build_points.to_vec());
+            last.texts.clear();
+            last.sources.clear();
+        }
+        with_points
+    };
+    let (tin, hidden, snapshot) = match base {
+        Some((k, stored)) => {
+            let (tin, hidden) = rebuild_on_snapshot(doc, &stored, &built[k + 1..])?;
+            (tin, hidden, Some(stored_triangulation(&stored)?))
+        }
+        None => rebuild(doc, &built, TinCrossingElevation::UseNone)?,
+    };
+    write_surface(doc, common, &name, &description, &definitions, auto_rebuild, &tin, &hidden, snapshot.as_ref().map(|(t, h)| (t, h.as_slice())), style, true)?;
+    if !ranges.is_empty() {
+        super::elevation_ranges::put_ranges(doc, surface, &ranges)?;
+    }
+    Ok(())
+}
+
+/// The triangulation `definitions` build on a stored snapshot: its drawn
+/// triangles are the start (pasted in, so their edges stay), the
+/// definitions apply on top.
+fn rebuild_on_snapshot(doc: &CadDocument, snapshot: &crate::classes::civil::TinSurface, definitions: &[TinDefinition]) -> Result<(Triangulation, Vec<bool>), DxfError> {
+    let drawn: Vec<[Vector3; 3]> = snapshot.visible_triangles().filter(|[a, b, c]| super::merge::proper((a.x, a.y), (b.x, b.y), (c.x, c.y))).collect();
+    if drawn.is_empty() {
+        return Err(invalid("the surface's snapshot has no triangles"));
+    }
+    let start = TinDefinition { operation: TinOperation::PasteSurface, id: [0; 16], texts: Vec::new(), sources: Vec::new() };
+    let resolved: Vec<TinDefinition> = std::iter::once(start).chain(with_source_geometry(doc, definitions)?).collect();
+    let mut pasted = vec![vec![drawn]];
+    pasted.extend(super::paste::pasted_surfaces(doc, definitions)?);
+    engine()?.build(&resolved, TinCrossingElevation::UseNone, &pasted, super::merge::metres_per_unit(doc)).ok_or_else(|| invalid("the edit leaves the surface with fewer than three points"))
+}
+
+/// A stored triangulation in the form the writer takes: the four bounding
+/// corners first, the deleted triangles left out, the hidden ones flagged.
+fn stored_triangulation(source: &crate::classes::civil::TinSurface) -> Result<(Triangulation, Vec<bool>), DxfError> {
     // The corners first, as the writer stores them.
     let corners: Vec<usize> = source.corners.iter().map(|c| *c as usize).collect();
     if corners.iter().any(|c| *c >= source.vertices.len()) {
@@ -637,16 +957,27 @@ pub fn add_tin_surface_copy(doc: &mut CadDocument, props: &SurfaceProperties, so
         tin.triangles.push(t.vertices.map(|v| at[v as usize]));
         hidden.push(!t.is_visible());
     }
+    Ok((tin, hidden))
+}
+
+/// Adds a static TIN surface that keeps a copy of `source`'s
+/// triangulation: one snapshot definition (kind 40, value 0) whose
+/// snapshot and the surface's own triangulation are both the copy, as the
+/// application writes a surface extracted from a corridor surface. The
+/// copy keeps every vertex and every triangle not deleted, the hidden ones
+/// hidden; `source` needs its four bounding corners and a triangle.
+pub fn add_tin_surface_copy(doc: &mut CadDocument, props: &SurfaceProperties, source: &crate::classes::civil::TinSurface) -> Result<Handle, DxfError> {
+    let (tin, hidden) = stored_triangulation(source)?;
     if tin.triangles.is_empty() {
         return Err(invalid("the source surface has no triangles"));
     }
     let snapshot = [TinDefinition { operation: TinOperation::Kind40(0), id: [0; 16], texts: Vec::new(), sources: Vec::new() }];
     let (common, style) = surface_common(doc, props)?;
-    write_surface(doc, common, &props.name, &props.description, &snapshot, false, &tin, &hidden, Some((&tin, &hidden)), style)
+    write_surface(doc, common, &props.name, &props.description, &snapshot, false, &tin, &hidden, Some((&tin, &hidden)), style, false)
 }
 
 /// The new surface's entity data (handle, owner, layer) and its style.
-fn surface_common(doc: &mut CadDocument, props: &SurfaceProperties) -> Result<(EntityCommon, u64), DxfError> {
+pub(super) fn surface_common(doc: &mut CadDocument, props: &SurfaceProperties) -> Result<(EntityCommon, u64), DxfError> {
     let layer = props.layer.as_deref().unwrap_or("0");
     let layer_handle = doc.layers.get(layer).map(|l| l.handle).ok_or_else(|| invalid("layer does not exist"))?;
     if default_style(doc).is_none() {
@@ -666,21 +997,36 @@ fn surface_common(doc: &mut CadDocument, props: &SurfaceProperties) -> Result<(E
     Ok((common, style))
 }
 
-fn add_surface(doc: &mut CadDocument, props: &SurfaceProperties, definitions: &[TinDefinition], auto_rebuild: bool, hidden_tris: &[[Vector3; 3]]) -> Result<Handle, DxfError> {
+/// The triangulation the definitions build, with their sources resolved
+/// in the drawing (point groups, line entities, pasted surfaces), the
+/// hidden flags, and the one snapshot's triangulation (a `Kind40`
+/// definition's), which keeps what the definitions before it build.
+pub(super) fn rebuild(doc: &CadDocument, definitions: &[TinDefinition], crossing: TinCrossingElevation) -> Result<(Triangulation, Vec<bool>, Option<(Triangulation, Vec<bool>)>), DxfError> {
     if definitions.len() > 31 {
         return Err(invalid("a surface holds at most 31 definitions"));
     }
     for d in definitions {
+        // ponytail: these kinds read and write but do not build; a surface
+        // holding one is refused rather than rebuilt without it.
+        if matches!(
+            d.operation,
+            TinOperation::DeleteLines(_) | TinOperation::DeleteVertices(_) | TinOperation::VerticesElevation { .. } | TinOperation::WallBreaklines { .. } | TinOperation::Faces { .. } | TinOperation::TinDemFile { .. } | TinOperation::Smooth { .. }
+        ) {
+            return Err(invalid("rebuilding a surface with this TIN definition kind is unsupported"));
+        }
         if d.sources.len() != d.source_count() || d.texts.len() != d.text_count() {
             return Err(invalid("a definition's texts or sources do not match its kind"));
         }
     }
     let resolved = with_source_geometry(doc, definitions)?;
+    // Each pasted surface's drawn triangles (a composite's members').
+    let pasted = super::paste::pasted_surfaces(doc, definitions)?;
+    let unit = super::merge::metres_per_unit(doc);
     // Whether the definitions bring any geometry in: a surface without any
     // stores the empty shell (the four bounding corners, no triangles), as
     // the application does for a surface it has not built.
     let geometry = |ds: &[TinDefinition]| {
-        ds.iter().any(|d| match &d.operation {
+        pasted[..ds.len()].iter().flatten().any(|p| !p.is_empty()) || ds.iter().any(|d| match &d.operation {
             TinOperation::AddPoints(p) | TinOperation::DrawingObjects { points: p, .. } => !p.is_empty(),
             TinOperation::Breaklines(_, l) | TinOperation::Contours(l) | TinOperation::Boundary { lines: l, .. } => l.polylines.iter().flatten().next().is_some(),
             TinOperation::AddVertex(_) | TinOperation::VertexElevation(_) => true,
@@ -699,26 +1045,34 @@ fn add_surface(doc: &mut CadDocument, props: &SurfaceProperties, definitions: &[
             if !all_finite {
                 return Err(invalid("a surface needs three or more finite points, distinct in plan"));
             }
-            super::tin_build::build(ds).ok_or_else(|| invalid("a surface needs three or more finite points, distinct in plan"))
+            engine()?.build(ds, crossing, &pasted[..ds.len()], unit).ok_or_else(|| invalid("a surface needs three or more finite points, distinct in plan, and pasted surfaces that overlay"))
         } else {
             Ok((Triangulation::empty(), Vec::new()))
         }
     };
-    let (mut tin, mut hidden) = built(&resolved)?;
-    mark_hidden(&mut tin, &mut hidden, hidden_tris);
+    let (tin, hidden) = built(&resolved)?;
     // A snapshot keeps what the definitions before it build.
     let snapshots: Vec<usize> = definitions.iter().enumerate().filter(|(_, d)| matches!(d.operation, TinOperation::Kind40(_))).map(|(i, _)| i).collect();
     let snapshot = match snapshots.as_slice() {
         [] => None,
-        [k] => {
-            let (mut tin, mut hidden) = built(&resolved[..*k]).map_err(|_| invalid("a snapshot needs a surface of three or more points before it"))?;
+        [k] => Some(built(&resolved[..*k]).map_err(|_about_the_whole_surface| invalid("a snapshot needs a surface of three or more points before it"))?),
+        _ => return Err(invalid("a surface holds one snapshot")),
+    };
+    Ok((tin, hidden, snapshot))
+}
+
+fn add_surface(doc: &mut CadDocument, props: &SurfaceProperties, definitions: &[TinDefinition], auto_rebuild: bool, hidden_tris: &[[Vector3; 3]], crossing: TinCrossingElevation) -> Result<Handle, DxfError> {
+    let (mut tin, mut hidden, snapshot) = rebuild(doc, definitions, crossing)?;
+    mark_hidden(&mut tin, &mut hidden, hidden_tris);
+    let snapshot = match snapshot {
+        None => None,
+        Some((mut tin, mut hidden)) => {
             mark_hidden(&mut tin, &mut hidden, hidden_tris);
             Some((tin, hidden))
         }
-        _ => return Err(invalid("a surface holds one snapshot")),
     };
     let (common, style) = surface_common(doc, props)?;
-    write_surface(doc, common, &props.name, &props.description, definitions, auto_rebuild, &tin, &hidden, snapshot.as_ref().map(|(t, h)| (t, h.as_slice())), style)
+    write_surface(doc, common, &props.name, &props.description, definitions, auto_rebuild, &tin, &hidden, snapshot.as_ref().map(|(t, h)| (t, h.as_slice())), style, false)
 }
 
 /// Adds a TIN surface whose stored triangulation is `triangles` over
@@ -744,12 +1098,17 @@ pub fn add_tin_surface_from_triangles(doc: &mut CadDocument, name: &str, vertice
     let snapshot = TinDefinition { operation: TinOperation::Kind40(0), id: [0; 16], texts: Vec::new(), sources: Vec::new() };
     let props = SurfaceProperties { name: name.into(), layer: layer.map(String::from), ..SurfaceProperties::default() };
     let (common, style) = surface_common(doc, &props)?;
-    write_surface(doc, common, name, "", &[snapshot], false, &tin, &hidden, Some((&tin, &hidden)), style)
+    write_surface(doc, common, name, "", &[snapshot], false, &tin, &hidden, Some((&tin, &hidden)), style, false)
 }
 
 /// The stored triangulation of [`add_tin_surface_from_triangles`]: the
 /// corners, the used points, the given triangles and the hidden fill.
-fn triangulation_from(vertices: &[Vector3], triangles: &[[usize; 3]], hidden: &[bool]) -> Result<(Triangulation, Vec<bool>), DxfError> {
+pub(super) fn triangulation_from(vertices: &[Vector3], triangles: &[[usize; 3]], hidden: &[bool]) -> Result<(Triangulation, Vec<bool>), DxfError> {
+    triangulation_within(vertices, triangles, hidden, &[])
+}
+
+/// [`triangulation_from`] with the corners also outside `extent`.
+pub(super) fn triangulation_within(vertices: &[Vector3], triangles: &[[usize; 3]], hidden: &[bool], extent: &[Vector3]) -> Result<(Triangulation, Vec<bool>), DxfError> {
     use std::collections::HashSet;
     if triangles.is_empty() {
         return Err(invalid("a surface needs one or more triangles"));
@@ -800,7 +1159,7 @@ fn triangulation_from(vertices: &[Vector3], triangles: &[[usize; 3]], hidden: &[
     // clockwise from the lower left; the lower two at the lowest
     // elevation, the upper two at the highest (as `tin_build`).
     let (mut lo, mut hi) = (points[0], points[0]);
-    for p in &points {
+    for p in points.iter().chain(extent) {
         lo = Vector3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
         hi = Vector3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
     }
@@ -812,7 +1171,7 @@ fn triangulation_from(vertices: &[Vector3], triangles: &[[usize; 3]], hidden: &[
     // precision in the orientation tests.
     let origin = corners_and_points[0];
     let local: Vec<Vector3> = corners_and_points.iter().map(|p| Vector3::new(p.x - origin.x, p.y - origin.y, 0.0)).collect();
-    let fill = super::tin_fill::fill(&local, &boundary).ok_or_else(|| invalid("the triangles overlap: their boundary cannot be filled"))?;
+    let fill = super::tin_fill::fill(&local, &boundary).ok_or_else(|| invalid("the triangles' boundary edges cross or touch: the area around them cannot be filled"))?;
     let mut all = given;
     let mut flags = hidden.to_vec();
     all.extend(fill);
@@ -833,11 +1192,270 @@ fn triangulation_from(vertices: &[Vector3], triangles: &[[usize; 3]], hidden: &[
     Ok((Triangulation { vertices: corners_and_points, triangles: all }, flags))
 }
 
+/// Removes a TIN surface the way the application's own deletion does —
+/// the entdel capture's d5 pair (`ENTDEL_d5_1.dwg` → `ENTDEL_d5_2.dwg`,
+/// the surface `EG`, handle `BB7`): the surface's record goes, and the
+/// model-space census is the before-file's minus exactly one line (the
+/// capture's census: `AeccDbSurfaceTin` 2→1, NO other class moves; the
+/// sibling surface `10C1` carries byte for bit). The records that named
+/// the surface back in the application's after-file are *objects* — the
+/// grading group `C85` drops its naming reference (118 → 115 bytes, its
+/// handle stream 24 bits shorter) and the grading criteria `C8C` keeps
+/// its first slot as a null (`BB7/04` → `0/04`, 136 → 134 bytes) — and
+/// the crate's object writer has no reference-edit re-encode yet, so
+/// they are left as the before-file carries them (the proof test pins
+/// that difference; completing it is an `src/io/` change, outside this
+/// lane's file set). An *entity* that names the surface back is written
+/// again with the reference dropped from its stream, its record
+/// qualified by a bit-for-bit re-encode first, all-or-nothing: nothing
+/// is removed until every record qualifies.
+///
+/// Refused, by name: a `surface` that is not a civil record; a record
+/// of another class; a naming entity's record that is not one this
+/// crate re-encodes bit for bit.
+pub fn remove_tin_surface(doc: &mut CadDocument, surface: Handle) -> Result<(), DxfError> {
+    let version = doc.version;
+    let erased = surface.value();
+    super::profile_view::qualify_civil_removal(doc, surface, "AECC_TIN_SURFACE", "TIN surface")?;
+    // The naming entities, collected first (the scan's borrow ends
+    // before anything is written), every record qualified before
+    // anything is removed or written.
+    let mut repairs: Vec<(Handle, EntityCommon, ArchEntityData)> = Vec::new();
+    for e in doc.entities() {
+        let EntityType::Extended(x) = e else { continue };
+        let ExtendedEntityData::Arch(a) = &x.data else { continue };
+        if x.common.handle.value() == erased || !a.typed_handles().iter().any(|(h, _)| *h == erased) {
+            continue;
+        }
+        let mut writer = DwgObjectWriter::new(doc)?;
+        let (raw0, _) = writer.encode_architecture_entity_with_references(&x.common, a, |_| {})?;
+        if !same_record_bits(&raw0, a.raw_dwg_data.as_deref().unwrap_or(&Vec::new())) {
+            return Err(invalid("a record that names the TIN surface back does not re-encode bit for bit"));
+        }
+        repairs.push((x.common.handle, x.common.clone(), a.clone()));
+    }
+    if doc.remove_entity(surface).is_none() {
+        return Err(invalid("the TIN surface was not found"));
+    }
+    for (handle, common, mut data) in repairs {
+        let mut writer = DwgObjectWriter::new(doc)?;
+        let (raw, bits) = writer.encode_architecture_entity_with_references(&common, &data, |refs| {
+            refs.retain(|r| r.handle.value() != erased);
+        })?;
+        let Some(EntityType::Extended(x)) = doc.get_entity_mut(handle) else { continue };
+        let ExtendedEntityData::Arch(a) = &mut x.data else { continue };
+        data.raw_dwg_data = Some(raw);
+        data.dwg_handle_bits = bits;
+        data.dwg_source_version = Some(version);
+        *a = data;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::io::dwg::{DwgReader, DwgWriter};
     use crate::types::DxfVersion;
+
+    /// The edit operations' recorded byte form: a Civil 3D 2027 surface
+    /// built from a point group, then a boundary, a breakline and a point
+    /// file added through the application's surface editor (a staged
+    /// capture: the surface saved after every edit, the definitions
+    /// decoded per stage; the recorded operation identifier is masked —
+    /// the application generates a fresh one per edit, as this writer
+    /// does). The boundary and breakline run along one polyline linked as
+    /// the source; the point file keeps the file's path (its text), the
+    /// format object (its source) and the file's FILETIME. All three
+    /// record flags 9: the application rebuilds on every edit and leaves
+    /// 0x04 clear with the source linked.
+    #[test]
+    fn the_edit_operations_write_the_captured_form() {
+        let zero_guid = "0".repeat(128);
+        let lines = |objects: u32| TinLines { objects, polylines: Vec::new(), mid_ordinate: 1.0, maximum_distance: 0.0, weeding_distance: 0.0, weeding_angle: 0.0 };
+        let cases: [(&str, TinOperation, String); 3] = [
+            (
+                "boundary",
+                TinOperation::Boundary { boundary_type: TinBoundaryType::Outer, non_destructive: false, lines: lines(1) },
+                format!("010000110101000010010100010000{zero_guid}01000000010100000001011001000000010100000001101010010000010010"),
+            ),
+            (
+                "breaklines",
+                TinOperation::Breaklines(TinBreaklineType::Standard, lines(1)),
+                format!("010000111001000010010100010000{zero_guid}01000000010100000001011001000000010100000001101010"),
+            ),
+            (
+                "point file",
+                TinOperation::PointFile { file_time: 134411462885241708, options: 0 },
+                format!("010001111001000010010100010000{zero_guid}1000100000111000011011011101000000010001101100111100110000001101101011000"),
+            ),
+        ];
+        for (label, operation, recorded) in cases {
+            let mut writer = DwgMergedWriter::new(crate::io::dwg::DwgVersion::AC24, DxfVersion::AC1032);
+            write_operation(&mut writer, &operation, [0; 16], true);
+            let raw = writer.main().to_bytes_snapshot();
+            let written: String = raw.iter().flat_map(|b| (0..8).rev().map(move |s| char::from(b'0' + (b >> s & 1)))).collect();
+            assert_eq!(&written[..recorded.len()], recorded, "the {label} edit's recorded form");
+        }
+    }
+
+    /// Civil 3D 2026 definitions of kinds 16, 42, 28 and 37 (#1037, each
+    /// from its header to its end, realigned to a byte) read field by field
+    /// and are written back bit for bit.
+    #[test]
+    fn civil_definitions_of_kinds_16_42_28_37_read_and_write_back() {
+        use crate::classes::civil::bits::Bits;
+        use crate::classes::civil::tin::read_operation;
+        use crate::io::dwg::DwgVersion;
+        let cases: [(&str, usize); 5] = [
+            ("4410944002a071741406413af49117fdacc7379501404000000000000c03f901406a40501405030000000000003e0fc000000000000f83f0000000000003e0fc", 510),
+            ("4a909441d08b69b42a124532d39f1d1783e532da411014100000000000a08f4000000000001c27d00000000000080594000000000003823d000000000000709f40000000000028165000000000000e08f4000000000002427d000000000000c0594000000000002823d000000000000909f40000000000028165010490140e4050240903", 1056),
+            ("47109441bf9d6b9d6052691ad747415e6f2af92636e1b7404f851f06c4", 231),
+            ("4950944122097573f18d390608a8035603d6107e4080000000002023d000000000001827d0000000000000241000000000002827d000000000000e058400", 492),
+            ("49529443fa5ae881c7d641021e882a92ea84b7f64080000000002023d000000000001827d0000000000000241000000000002827d00000000000000e83f0", 492),
+        ];
+        let v2 = Vector2::new;
+        for (hex, len) in cases {
+            let data: Vec<u8> = (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap()).collect();
+            let mut bits = Bits::new(&data, 0, data.len() * 8);
+            let read = read_operation(&mut bits).unwrap_or_else(|| panic!("{hex}"));
+            assert_eq!(bits.pos, len);
+            match &read.operation {
+                TinOperation::WallBreaklines { lines, stored, elevations } => {
+                    assert_eq!((lines.objects, lines.mid_ordinate), (1, 0.125));
+                    assert_eq!(*stored, [1, 1, 1]);
+                    assert_eq!(*elevations, vec![1.5; 3]);
+                }
+                TinOperation::Faces { object_type, maintain_edges, points, edges } => {
+                    assert_eq!((*object_type, *maintain_edges), (4, true));
+                    assert_eq!(points[0], Vector3::new(1012.0, 2012.0, 102.0));
+                    assert_eq!(points.len(), 4);
+                    assert_eq!(*edges, vec![[0, 1], [3, 0], [1, 2], [2, 3]]);
+                }
+                TinOperation::TinDemFile { stored, options, file_time } => {
+                    assert_eq!((*file_time, *stored, *options), (0x01DD_86DB_6CF0_51F8, None, 0b010));
+                    assert_eq!(read.text_count(), 2);
+                }
+                TinOperation::VerticesElevation { vertices, elevation, delta } => {
+                    assert_eq!(*vertices, vec![v2(1008.0, 2008.0), v2(1024.0, 2024.0)]);
+                    assert_eq!((*elevation, *delta), if *delta { (0.75, true) } else { (99.5, false) });
+                }
+                other => panic!("{other:?}"),
+            }
+            let mut writer = DwgMergedWriter::new(DwgVersion::AC24, DxfVersion::AC1032);
+            write_operation(&mut writer, &read.operation, read.id, true);
+            let raw = writer.main().to_bytes_snapshot();
+            let bit = |d: &[u8], i: usize| d[i / 8] >> (7 - i % 8) & 1;
+            assert!(raw.len() * 8 >= len && (0..len).all(|i| bit(&raw, i) == bit(&data, i)), "{hex}");
+        }
+    }
+
+    /// Civil 3D 2026 smoothing definitions (kind 11, #1037: natural
+    /// neighbour on a grid and at centroids, Kriging spherical; each from
+    /// its header to its end, realigned to a byte) read field by field and
+    /// are written back bit for bit.
+    #[test]
+    fn civil_smoothing_definitions_read_and_write_back() {
+        use crate::classes::civil::bits::Bits;
+        use crate::classes::civil::tin::read_operation;
+        use crate::io::dwg::DwgVersion;
+        let cases: [(&str, usize, i32, usize, usize); 3] = [
+            ("42d09440fd69d3833dfd31269ff976bed11042ba1409238cf98040000354a4d54f87f00000e37c7c8de8000000e401100091900000000002023d000000000000609f4080000000000a08f4000000000001827d0200000000003023d000000000000609f4080000000000e08f4000000000001827d02000000000000241000000000000609f4080000000000808f4000000000001c27d0200000000002823d000000000000709f4080000000000c08f4000000000001c27d0200000000003823d000000000000709f408000000000000904000000000001c27d0200000000002023d000000000000809f4080000000000a08f4000000000002027d0200000000003023d000000000000809f4080000000000e08f4000000000002027d02000000000000241000000000000809f4080000000000808f4000000000002427d0200000000002823d000000000000909f4080000000000c08f4000000000002427d0200000000003823d000000000000909f408000000000000904000000000002427d0200000000002023d000000000000a09f4080000000000a08f4000000000002827d0200000000003023d000000000000a09f4080000000000e08f4000000000002827d02000000000000241000000000000a09f4080", 3754, 0x0010_01E4, 0, 25),
+            ("42d0944250d080cca081612a479cfc1d492cf9ce8de0d8df4f77f000000000000001827d000400200090815555555556563d00aaaaaaaaaa6a9f40000000000010165005555555555d58f402aaaaaaaaa9aa7d00aaaaaaaaaa5259402aaaaaaaaaaaa3d005555555555759f402aaaaaaaaa9496500aaaaaaaaaaea8f4015555555555d67d00aaaaaaaaaa62594015555555556563d00aaaaaaaaaa8a9f402aaaaaaaaa98965005555555555d58f402aaaaaaaaaa2a7d00aaaaaaaaaa7259402aaaaaaaaaaaa3d005555555555959f402aaaaaaaaa9c96500aaaaaaaaaaea8f4015555555556567d0000000000008059400", 1924, 0x0020_0004, 0, 8),
+            ("42d094438ea018909e7e8d26c686aa30bb70f6ca0000000000000a5000000000000000240000000000000360fc8a2110004640000000000408f4000000000001027d00000000000000594000000000002023d000000000000409f40000000000004165000000000000c08f4000000000001027d000000000000205940000000000000241000000000000409f4000000000000c16500000000000020904000000000001027d00000000000040594000000000001023d000000000000609f40000000000008165000000000000808f4000000000001827d00000000000030594000000000003023d000000000000609f4000000000001016500000000000000904000000000001827d000000000000505940000000000008241000000000000609f40000000000018165000000000000408f4000000000002027d00000000000040594000000000002023d000000000000809f40000000000014165000000000000c08f4000000000002027d000000000000685940000000000000241000000000000809f4000000000001c16500000000000020904000000000002027d00000000000080594000000000001023d000000000000a09f40000000000018165000000000000808f4000000000002827d00000000000070594000000000003023d000000000000a09f4000000000002016500000000000000904000000000002827d000000000000905940000000000008241000000000000a09f40000000000028165000000000000408f4000000000003027d00000000000080594000000000002023d000000000000c09f40000000000024165000000000000c08f4000000000003027d000000000000a05940000000000000241000000000000c09f4000000000002c16500000000000020904000000000003027d000000000000c059404640000000000808f4000000000001827d0200000000002823d000000000000609f4080000000000c08f4000000000001827d0200000000003823d000000000000609f408000000000000904000000000001827d0200000000002023d000000000000709f4080000000000a08f4000000000001c27d0200000000003023d000000000000709f4080000000000e08f4000000000001c27d02000000000000241000000000000709f4080000000000808f4000000000002027d0200000000002823d000000000000809f4080000000000c08f4000000000002027d0200000000003823d000000000000809f408000000000000904000000000002027d0200000000002023d000000000000909f4080000000000a08f4000000000002427d0200000000003023d000000000000909f4080000000000e08f4000000000002427d02000000000000241000000000000909f4080000000000808f4000000000002827d0200000000002823d000000000000a09f4080000000000c08f4000000000002827d0200000000003823d000000000000a09f408000000000000904000000000002827d02", 8712, 0x0010_218A, 25, 25),
+        ];
+        for (hex, len, word, sample_count, point_count) in cases {
+            let data: Vec<u8> = (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap()).collect();
+            let mut bits = Bits::new(&data, 0, data.len() * 8);
+            let read = read_operation(&mut bits).unwrap_or_else(|| panic!("{hex}"));
+            assert_eq!(bits.pos, len);
+            let TinOperation::Smooth { a, c, nugget, options, samples, points } = &read.operation else {
+                panic!("{:?}", read.operation)
+            };
+            assert_eq!((*options, samples.len(), points.len()), (word, sample_count, point_count));
+            if sample_count > 0 {
+                assert_eq!((*a, *c, *nugget), (12.5, 2.25, 0.375));
+                assert_eq!((samples[0].x, samples[0].y), (1000.0, 2000.0));
+            }
+            let mut writer = DwgMergedWriter::new(DwgVersion::AC24, DxfVersion::AC1032);
+            write_operation(&mut writer, &read.operation, read.id, true);
+            let raw = writer.main().to_bytes_snapshot();
+            let bit = |d: &[u8], i: usize| d[i / 8] >> (7 - i % 8) & 1;
+            assert!(raw.len() * 8 >= len && (0..len).all(|i| bit(&raw, i) == bit(&data, i)), "{hex}");
+        }
+    }
+
+    /// Civil 3D 2026's empty surface (#1037 S26-EMPTY: created and rebuilt,
+    /// nothing else) is in the no-definitions form: it reads an empty
+    /// definition list, its name and its corner shell.
+    #[test]
+    fn a_civil_empty_surface_reads_an_empty_definition_list() {
+        let hex = [
+            "7a809c89aab002b002000008000000a800000024000000408cb5781daf1544408cb5781daf1544408cb5781daf154400",
+            "000000000000000000000000000000000000000000f03f000000000000f03f000000000000000000000000000000009a",
+            "9999999999c93f000000000000f03f000000000000000041006500630063004400620053007500720066006100630065",
+            "00540069006e002000280041006500630063004c0061006e006400310033003000290000000000840000000600000005",
+            "000000408cb5781daf1544408cb5781daf1544408cb5781daf1544408cb5781daf1544408cb5781daf1544408cb5781d",
+            "af1544408cb5781daf1544408cb5781daf1544408cb5781daf1544408cb5781daf1544408cb5781daf1544408cb5781d",
+            "af1544408cb5781daf1544408cb5781daf1544408cb5781daf1544840000000600000005000000408cb5781daf154440",
+            "8cb5781daf1544408cb5781daf15c4408cb5781daf1544408cb5781daf1544408cb5781daf15c4408cb5781daf154440",
+            "8cb5781daf1544408cb5781daf15c4408cb5781daf1544408cb5781daf1544408cb5781daf15c4408cb5781daf154440",
+            "8cb5781daf1544408cb5781daf15c43c0000000600000002000000408cb5781daf1544408cb5781daf1544408cb5781d",
+            "af15c4408cb5781daf1544408cb5781daf1544408cb5781daf15443c0000000600000002000000408cb5781daf154440",
+            "8cb5781daf1544408cb5781daf15c4408cb5781daf1544408cb5781daf1544408cb5781daf15443c0000000600000002",
+            "000000408cb5781daf1544408cb5781daf1544408cb5781daf15c4408cb5781daf1544408cb5781daf1544408cb5781d",
+            "af15443c0000000600000002000000408cb5781daf1544408cb5781daf1544408cb5781daf15c4408cb5781daf154440",
+            "8cb5781daf1544408cb5781daf15440800000015000000a3400010eaa18718ea82a1008be0420a840523c020602128f0",
+            "086c130f00811ffffffffffffdefe40880005a046f3eaddea02498800018001846020504e3c02047ffffffffffff7bf8",
+            "503c020284200000000000000000000000000000000a9a9a940690140501901000000000000a15ac3fffffffe8810080",
+            "000f0a935354cc0c5049014090340000000ffffffffffffffffffffef7fffffffffffffef7fffffffffffffef7f40000",
+            "000ffffffffffffffffffffefffffffffffffffef7fffffffffffffef7f40000000ffffffffffffffffffffeffffffff",
+            "fffffffefffffffffffffffefff40000000ffffffffffffffffffffef7fffffffffffffefffffffffffffffefffaa17c",
+            "09484a98019001b0016802280268028002a002c80228dc00de004000c800ca00cc00d200dc00d200e800d200de00dc00",
+            "4000c200e8004000c200d800d8017500cc9c909444100c141489643f",
+        ]
+        .concat();
+        let mut a = ArchEntityData::from_parts("AECC_TIN_SURFACE", "AeccDbSurfaceTin", None);
+        a.raw_dwg_data = Some((0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap()).collect());
+        a.dwg_type_code = 730;
+        a.dwg_handle_bits = 94;
+        a.dwg_source_version = Some(DxfVersion::AC1032);
+        assert_eq!(a.tin_definitions(), Some((Vec::new(), false)));
+        assert_eq!(a.surface_name().as_deref(), Some("S26-EMPTY"));
+        let shell = a.tin_surface().unwrap();
+        assert_eq!((shell.vertices.len(), shell.triangles.len()), (4, 0));
+    }
+
+    #[test]
+    fn written_standard_breaklines_have_the_native_current_operation_flags() {
+        use crate::classes::civil::bits::Bits;
+        use crate::classes::civil::TinLines;
+        use crate::io::dwg::DwgVersion;
+
+        // Civil 3D saves 0x09 after rebuilding a standard operation with
+        // either inline data or a live source. With 0x04 set in the live
+        // operation, it opens the same stored mesh as out of date.
+        for objects in [0, 1] {
+            let operation = TinOperation::Breaklines(TinBreaklineType::Standard, TinLines {
+                objects,
+                polylines: if objects == 0 {
+                    vec![vec![Vector3::new(2.0, 3.0, 2.0), Vector3::new(8.0, 7.0, 3.0)]]
+                } else {
+                    Vec::new()
+                },
+                mid_ordinate: 0.1,
+                maximum_distance: 5.0,
+                weeding_distance: 5.0,
+                weeding_angle: 0.0,
+            });
+            let mut writer = DwgMergedWriter::new(DwgVersion::AC24, DxfVersion::AC1032);
+            write_operation(&mut writer, &operation, [0; 16], false);
+            let raw = writer.main().to_bytes_snapshot();
+            let mut bits = Bits::new(&raw, 0, raw.len() * 8);
+            assert_eq!(bits.bit_long(), Some(TinBreaklineType::Standard as i32));
+            assert_eq!(bits.bit_long(), Some(0x09), "source object count {objects}");
+        }
+    }
 
     fn orient(a: Vector3, b: Vector3, c: Vector3) -> f64 {
         (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
@@ -845,7 +1463,7 @@ mod tests {
 
     /// A drawing with a stand-in style tree (only the keys and references
     /// the surface writer looks up).
-    fn drawing() -> CadDocument {
+    pub(in crate::classes::civil::create) fn drawing() -> CadDocument {
         let mut doc = CadDocument::new();
         doc.version = DxfVersion::AC1032;
         let root = ensure_civil(&mut doc).unwrap();
@@ -868,37 +1486,64 @@ mod tests {
     }
 
     #[test]
-    fn the_triangulation_is_delaunay_with_hidden_corner_triangles() {
-        let pts: Vec<Vector3> = [(0.0, 0.0, 0.0), (10.0, 0.0, 1.0), (0.0, 10.0, 2.0), (10.0, 10.0, 3.0), (20.0, 0.0, 1.5), (20.0, 10.0, 2.5), (5.0, 5.0, 4.0), (15.0, 5.0, 3.5), (0.0, 20.0, 2.0), (20.0, 20.0, 5.0)].iter().map(|p| Vector3::new(p.0, p.1, p.2)).collect();
-        let t = triangulate_in(&pts, &pts);
-        assert_eq!(t.vertices.len(), 14);
-        // Euler: 2n - 2 - (hull vertices: the four corners).
-        assert_eq!(t.triangles.len(), 2 * 14 - 2 - 4);
-        for [a, b, c] in &t.triangles {
-            assert!(orient(t.vertices[*a], t.vertices[*b], t.vertices[*c]) > 0.0);
-            for p in 0..t.vertices.len() {
-                assert!(!in_circle(t.vertices[*a], t.vertices[*b], t.vertices[*c], t.vertices[p]) || [*a, *b, *c].contains(&p));
-            }
-        }
-        // The points' own triangles, the ones that touch no corner.
-        assert_eq!(t.triangles.iter().filter(|tr| tr.iter().all(|v| *v >= 4)).count(), 11);
-        let n = t.neighbors();
-        assert!(n.iter().flatten().filter(|x| **x == -1).count() == 4);
+    fn a_compact_data_reference_uses_its_numbered_local_name() {
+        use crate::entities::{EntityType, ExtendedEntityData};
+
+        let mut doc = drawing();
+        let source = add_empty_tin_surface(&mut doc, "Source terrain", None).unwrap();
+        let EntityType::Extended(entity) = doc.get_entity(source).unwrap() else {
+            panic!("expected a custom TIN entity");
+        };
+        let ExtendedEntityData::Arch(data) = &entity.data else {
+            panic!("expected an architectural record");
+        };
+        let (raw, start, end) = data.main_stream().unwrap();
+        let fields: String = (start..end)
+            .map(|bit| if raw[bit / 8] & (0x80 >> (bit % 8)) != 0 { '1' } else { '0' })
+            .collect();
+        let mut common = entity.common.clone();
+        common.handle = doc.allocate_handle();
+        let local_name = "Survey terrain (2) (1)";
+        let strings = [
+            "",
+            "",
+            "../references/Terrain.dwg",
+            "AeccDbSurfaceTin",
+            "C:/Source/TERRAIN.DWG:Survey terrain",
+            local_name,
+            "Existing terrain reference",
+            "",
+        ].map(String::from).to_vec();
+        let handle = put_entity(
+            &mut doc,
+            "AECC_TIN_SURFACE",
+            common,
+            |writer| bits(writer, &fields),
+            Body { refs: Vec::new(), strings },
+        ).unwrap();
+        let EntityType::Extended(entity) = doc.get_entity(handle).unwrap() else {
+            panic!("expected a custom TIN entity");
+        };
+        let ExtendedEntityData::Arch(data) = &entity.data else {
+            panic!("expected an architectural record");
+        };
+        assert!(data.tin_surface().is_some());
+        assert_eq!(data.surface_name().as_deref(), Some(local_name));
     }
 
     #[test]
     fn surfaces_round_trip() {
         let mut doc = drawing();
         let pts = [Vector3::new(0.0, 0.0, 0.0), Vector3::new(10.0, 0.0, 1.0), Vector3::new(0.0, 10.0, 2.0)];
-        assert!(add_tin_surface(&mut doc, "S", &pts[..2], None).is_err());
-        assert!(add_tin_surface(&mut doc, "S", &[pts[0], pts[1], Vector3::new(0.0, 0.0, 5.0)], None).is_err());
+        add_tin_surface(&mut doc, "S", &pts[..2], None).unwrap_err();
+        add_tin_surface(&mut doc, "S", &[pts[0], pts[1], Vector3::new(0.0, 0.0, 5.0)], None).unwrap_err();
         let h = add_tin_surface(&mut doc, "S", &pts, None).unwrap();
         let path = std::env::temp_dir().join(format!("civil-tin-{}.dwg", std::process::id()));
         DwgWriter::write_to_file(&path, &doc).unwrap();
         let back = DwgReader::from_file(&path).unwrap().read().unwrap();
-        let _ = std::fs::remove_file(&path);
-        let Some(crate::entities::EntityType::Extended(x)) = back.get_entity(h) else { panic!() };
-        let crate::entities::ExtendedEntityData::Arch(a) = &x.data else { panic!() };
+        std::fs::remove_file(&path).unwrap();
+        let Some(EntityType::Extended(x)) = back.get_entity(h) else { panic!() };
+        let ExtendedEntityData::Arch(a) = &x.data else { panic!() };
         let tin = a.tin_surface().unwrap();
         assert_eq!(tin.vertices.len(), 7);
         let drawn: Vec<_> = tin.visible_triangles().collect();
@@ -915,8 +1560,8 @@ mod tests {
         let h = add_tin_surface_with_properties(&mut doc, &props, &defs, false).unwrap();
         let empty = add_tin_surface_with_properties(&mut doc, &SurfaceProperties { name: "E".into(), description: "Description".into(), ..props.clone() }, &[], false).unwrap();
         let read = |doc: &CadDocument, h: Handle| {
-            let Some(crate::entities::EntityType::Extended(x)) = doc.get_entity(h) else { panic!() };
-            let crate::entities::ExtendedEntityData::Arch(a) = &x.data else { panic!() };
+            let Some(EntityType::Extended(x)) = doc.get_entity(h) else { panic!() };
+            let ExtendedEntityData::Arch(a) = &x.data else { panic!() };
             a.clone()
         };
         let source = read(&doc, h).tin_surface().unwrap();
@@ -924,7 +1569,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("civil-tin-props-{}.dwg", std::process::id()));
         DwgWriter::write_to_file(&path, &doc).unwrap();
         let back = DwgReader::from_file(&path).unwrap().read().unwrap();
-        let _ = std::fs::remove_file(&path);
+        std::fs::remove_file(&path).unwrap();
         let a = read(&back, h);
         assert_eq!(a.surface_name().as_deref(), Some("EG"));
         assert_eq!(a.decode().strings[3], "Existing ground");
@@ -955,7 +1600,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("civil-tin-new-{}.dwg", std::process::id()));
         DwgWriter::write_to_file(&path, &doc).unwrap();
         let back = DwgReader::from_file(&path).unwrap().read().unwrap();
-        let _ = std::fs::remove_file(&path);
+        std::fs::remove_file(&path).unwrap();
         let style = default_style(&back).unwrap();
         let o = object(&back, Handle::new(style)).unwrap();
         assert_eq!(o.dxf_name, "AECC_SURFACE_STYLE");
@@ -966,41 +1611,36 @@ mod tests {
     }
 
     #[test]
-    fn definitions_round_trip_and_shape_the_triangulation() {
+    fn definitions_round_trip() {
         use crate::classes::civil::{TinBoundaryType, TinLines};
         let mut doc = drawing();
         let grid: Vec<Vector3> = (0..5).flat_map(|i| (0..5).map(move |j| Vector3::new(i as f64 * 25.0, j as f64 * 25.0, 10.0 + i as f64 + j as f64))).collect();
         let lines = |pl: Vec<Vector3>| TinLines { objects: 0, polylines: vec![pl], mid_ordinate: 1.0, maximum_distance: 0.0, weeding_distance: 0.0, weeding_angle: 0.0 };
         let def = |operation, texts: &[&str]| TinDefinition { operation, id: [0; 16], texts: texts.iter().map(|t| t.to_string()).collect(), sources: Vec::new() };
         let (a, b) = (Vector3::new(10.0, 40.0, 30.0), Vector3::new(90.0, 55.0, 30.0));
-        let defs = vec![
+        let mut defs = vec![
             def(TinOperation::AddPoints(grid), &[]),
             def(TinOperation::Breaklines(TinBreaklineType::Standard, lines(vec![a, b])), &["B1"]),
             def(TinOperation::Boundary { boundary_type: TinBoundaryType::Hide, non_destructive: false, lines: lines(vec![Vector3::new(70.0, -5.0, 0.0), Vector3::new(105.0, -5.0, 0.0), Vector3::new(105.0, 30.0, 0.0), Vector3::new(70.0, 30.0, 0.0), Vector3::new(70.0, -5.0, 0.0)]) }, &["H1"]),
             def(TinOperation::DeleteVertex(Vector2::new(25.0, 75.0)), &[]),
             def(TinOperation::Raise(2.0), &[]),
         ];
+        // A caller's id is kept; an all-zero one gets a new id.
+        defs[0].id = [7; 16];
         // Texts must match the kinds.
-        assert!(add_tin_surface_with(&mut doc, "S", &defs[1..2].iter().map(|d| TinDefinition { texts: Vec::new(), ..d.clone() }).collect::<Vec<_>>(), false, None).is_err());
+        add_tin_surface_with(&mut doc, "S", &defs[1..2].iter().map(|d| TinDefinition { texts: Vec::new(), ..d.clone() }).collect::<Vec<_>>(), false, None).unwrap_err();
         let h = add_tin_surface_with(&mut doc, "S", &defs, true, None).unwrap();
         let path = std::env::temp_dir().join(format!("civil-tin-defs-{}.dwg", std::process::id()));
         DwgWriter::write_to_file(&path, &doc).unwrap();
         let back = DwgReader::from_file(&path).unwrap().read().unwrap();
-        let _ = std::fs::remove_file(&path);
-        let Some(crate::entities::EntityType::Extended(x)) = back.get_entity(h) else { panic!() };
-        let crate::entities::ExtendedEntityData::Arch(r) = &x.data else { panic!() };
+        std::fs::remove_file(&path).unwrap();
+        let Some(EntityType::Extended(x)) = back.get_entity(h) else { panic!() };
+        let ExtendedEntityData::Arch(r) = &x.data else { panic!() };
         let (read, auto) = r.tin_definitions().unwrap();
         assert!(auto);
         assert_eq!(read.iter().map(|d| (&d.operation, &d.texts)).collect::<Vec<_>>(), defs.iter().map(|d| (&d.operation, &d.texts)).collect::<Vec<_>>());
-        let tin = r.tin_surface().unwrap();
-        // The breakline is an edge, raised with everything; the deleted
-        // vertex is gone; the hide boundary hides the cell it holds.
-        let at = |p: Vector3| tin.vertices.iter().position(|v| v.position.x == p.x && v.position.y == p.y).unwrap() as u32;
-        let (ia, ib) = (at(a), at(b));
-        assert_eq!(tin.vertices[ia as usize].position.z, 32.0);
-        assert!(tin.triangles.iter().any(|t| t.is_visible() && t.vertices.contains(&ia) && t.vertices.contains(&ib)));
-        assert!(!tin.vertices.iter().any(|v| v.position.x == 25.0 && v.position.y == 75.0));
-        assert!(!tin.visible_triangles().any(|t| t.iter().all(|p| p.x >= 75.0 && p.y <= 25.0)));
+        assert_eq!(read[0].id, [7; 16]);
+        assert_ne!(read[1].id, [0; 16]);
     }
 
     /// A snapshot keeps what the definitions before it build; the surface
@@ -1011,13 +1651,31 @@ mod tests {
         let def = |operation| TinDefinition { operation, id: [0; 16], texts: Vec::new(), sources: Vec::new() };
         let grid: Vec<Vector3> = (0..3).flat_map(|i| (0..3).map(move |j| Vector3::new(i as f64 * 10.0, j as f64 * 10.0, 5.0))).collect();
         let defs = [def(TinOperation::AddPoints(grid)), def(TinOperation::Kind40(0)), def(TinOperation::Raise(2.0))];
-        assert!(add_tin_surface_with(&mut doc, "T", &[defs[0].clone(), defs[1].clone(), defs[1].clone()], false, None).is_err());
+        add_tin_surface_with(&mut doc, "T", &[defs[0].clone(), defs[1].clone(), defs[1].clone()], false, None).unwrap_err();
         let h = add_tin_surface_with(&mut doc, "S", &defs, false, None).unwrap();
-        let Some(crate::entities::EntityType::Extended(x)) = doc.get_entity(h) else { panic!() };
-        let crate::entities::ExtendedEntityData::Arch(a) = &x.data else { panic!() };
+        let Some(EntityType::Extended(x)) = doc.get_entity(h) else { panic!() };
+        let ExtendedEntityData::Arch(a) = &x.data else { panic!() };
         let (now, kept) = (a.tin_surface().unwrap(), a.tin_snapshot().unwrap());
         assert_eq!((now.vertices.len(), kept.vertices.len(), now.vertices[4].position.z, kept.vertices[4].position.z), (13, 13, 7.0, 5.0));
         assert_eq!(a.tin_definitions().unwrap().0.len(), 3);
+    }
+
+    /// An edit on a surface of given triangles (an import) starts from its
+    /// snapshot: the stored triangles plus the edit, the snapshot kept as
+    /// it was, the edit recorded after it (#5340 in OpenCADStudio).
+    #[test]
+    fn an_edit_on_given_triangles_builds_on_the_snapshot() {
+        let mut doc = drawing();
+        let v = [Vector3::new(0.0, 0.0, 1.0), Vector3::new(10.0, 0.0, 2.0), Vector3::new(10.0, 10.0, 3.0), Vector3::new(0.0, 10.0, 4.0)];
+        let h = add_tin_surface_from_triangles(&mut doc, "Imported", &v, &[[0, 1, 2], [0, 2, 3]], &[false; 2], None).unwrap();
+        add_tin_surface_edit(&mut doc, h, TinOperation::AddVertex(Vector3::new(5.0, 4.0, 9.0))).unwrap();
+        let Some(EntityType::Extended(x)) = doc.get_entity(h) else { panic!() };
+        let ExtendedEntityData::Arch(a) = &x.data else { panic!() };
+        let (now, kept) = (a.tin_surface().unwrap(), a.tin_snapshot().unwrap());
+        assert_eq!((now.vertices.len(), kept.vertices.len(), kept.visible_triangles().count()), (9, 8, 2));
+        assert!(now.vertices.iter().any(|p| p.position == Vector3::new(5.0, 4.0, 9.0)));
+        let ops: Vec<TinOperation> = a.tin_definitions().unwrap().0.into_iter().map(|d| d.operation).collect();
+        assert_eq!(ops, [TinOperation::Kind40(0), TinOperation::AddVertex(Vector3::new(5.0, 4.0, 9.0))]);
     }
 
     /// An imported surface's hidden regions ride in with the rebuild: a
@@ -1030,8 +1688,8 @@ mod tests {
         let pts: Vec<Vector3> = [(0.0, 0.0, 0.0), (10.0, 0.0, 1.0), (0.0, 10.0, 2.0), (10.0, 10.0, 3.0), (20.0, 0.0, 1.5), (20.0, 10.0, 2.5), (5.0, 5.0, 4.0), (15.0, 5.0, 3.5), (0.0, 20.0, 2.0), (20.0, 20.0, 5.0)].iter().map(|p| Vector3::new(p.0, p.1, p.2)).collect();
         let built = |doc: &mut CadDocument| {
             let h = add_tin_surface(doc, "S", &pts, None).unwrap();
-            let Some(crate::entities::EntityType::Extended(x)) = doc.get_entity(h) else { panic!() };
-            let crate::entities::ExtendedEntityData::Arch(a) = &x.data else { panic!() };
+            let Some(EntityType::Extended(x)) = doc.get_entity(h) else { panic!() };
+            let ExtendedEntityData::Arch(a) = &x.data else { panic!() };
             a.tin_surface().unwrap()
         };
         let t = built(&mut doc);
@@ -1040,8 +1698,8 @@ mod tests {
         moved.reverse();
         let mut doc = drawing();
         let t = add_tin_surface_hidden(&mut doc, "S", &pts, &[moved], None).unwrap();
-        let Some(crate::entities::EntityType::Extended(x)) = doc.get_entity(t) else { panic!() };
-        let crate::entities::ExtendedEntityData::Arch(a) = &x.data else { panic!() };
+        let Some(EntityType::Extended(x)) = doc.get_entity(t) else { panic!() };
+        let ExtendedEntityData::Arch(a) = &x.data else { panic!() };
         let tin = a.tin_surface().unwrap();
         let (corner, interior) = tin.triangles.iter().filter(|tr| tr.flags & 1 != 0).partition::<Vec<_>, _>(|tr| tr.vertices.iter().any(|v| *v < 4));
         assert_eq!(interior.len(), 1);
@@ -1051,8 +1709,8 @@ mod tests {
         // A triple at plan positions no triangle holds is dropped.
         let mut doc = drawing();
         let t = add_tin_surface_hidden(&mut doc, "S", &pts, &[moved, [Vector3::new(-1.0, -1.0, 0.0), Vector3::new(-2.0, -1.0, 0.0), Vector3::new(-1.0, -2.0, 0.0)]], None).unwrap();
-        let Some(crate::entities::EntityType::Extended(x)) = doc.get_entity(t) else { panic!() };
-        let crate::entities::ExtendedEntityData::Arch(a) = &x.data else { panic!() };
+        let Some(EntityType::Extended(x)) = doc.get_entity(t) else { panic!() };
+        let ExtendedEntityData::Arch(a) = &x.data else { panic!() };
         let tin = a.tin_surface().unwrap();
         assert_eq!(tin.triangles.iter().filter(|tr| tr.flags & 1 != 0 && tr.vertices.iter().all(|v| *v >= 4)).count(), 1);
     }
@@ -1063,16 +1721,16 @@ mod tests {
     #[test]
     fn an_empty_surface_round_trips_as_a_shell() {
         let mut doc = drawing();
-        let h = crate::classes::civil::add_empty_tin_surface(&mut doc, "EG", None).unwrap();
+        let h = add_empty_tin_surface(&mut doc, "EG", None).unwrap();
         let snapshot_only = [TinDefinition { operation: TinOperation::Kind40(0), id: [0; 16], texts: Vec::new(), sources: Vec::new() }];
         let hs = add_tin_surface_with(&mut doc, "SNAP", &snapshot_only, false, None).unwrap();
         let path = std::env::temp_dir().join(format!("civil-tin-empty-{}.dwg", std::process::id()));
         DwgWriter::write_to_file(&path, &doc).unwrap();
         let back = DwgReader::from_file(&path).unwrap().read().unwrap();
-        let _ = std::fs::remove_file(&path);
+        std::fs::remove_file(&path).unwrap();
         for (handle, snapshot) in [(h, false), (hs, true)] {
-            let Some(crate::entities::EntityType::Extended(x)) = back.get_entity(handle) else { panic!() };
-            let crate::entities::ExtendedEntityData::Arch(a) = &x.data else { panic!() };
+            let Some(EntityType::Extended(x)) = back.get_entity(handle) else { panic!() };
+            let ExtendedEntityData::Arch(a) = &x.data else { panic!() };
             let shell = a.tin_surface().unwrap();
             assert_eq!(shell.vertices.len(), 4);
             assert!(shell.triangles.is_empty());
@@ -1080,6 +1738,8 @@ mod tests {
             assert_eq!(shell.vertices[0].position, Vector3::new(m, m, m));
             assert_eq!(shell.vertices[3].position, Vector3::new(m, -m, -m));
             assert_eq!(a.tin_snapshot().is_some(), snapshot);
+            // An empty surface reads an empty list, not "unread" (#1037).
+            assert_eq!(a.tin_definitions().map(|(d, _)| d.len()), Some(usize::from(snapshot)));
             if snapshot {
                 assert_eq!(a.tin_snapshot().unwrap().triangles.len(), 0);
             }
@@ -1091,9 +1751,9 @@ mod tests {
         let path = std::env::temp_dir().join(format!("civil-tin-{tag}-{}.dwg", std::process::id()));
         DwgWriter::write_to_file(&path, doc).unwrap();
         let back = DwgReader::from_file(&path).unwrap().read().unwrap();
-        let _ = std::fs::remove_file(&path);
-        let Some(crate::entities::EntityType::Extended(x)) = back.get_entity(h) else { panic!() };
-        let crate::entities::ExtendedEntityData::Arch(a) = &x.data else { panic!() };
+        std::fs::remove_file(&path).unwrap();
+        let Some(EntityType::Extended(x)) = back.get_entity(h) else { panic!() };
+        let ExtendedEntityData::Arch(a) = &x.data else { panic!() };
         (a.tin_surface().unwrap(), a.tin_snapshot())
     }
 
@@ -1283,5 +1943,110 @@ mod tests {
             assert_eq!(drawn_set(&tin), given_set(&rv, &rt, &hidden), "rotation {k}");
             assert_eq!(tin.triangles.len(), 2 * tin.vertices.len() - 6, "rotation {k}");
         }
+    }
+
+    /// Two separate triangles whose rightmost points line up: the second
+    /// bridge must leave the corner the first bridge already uses from the
+    /// side that faces it (#1456).
+    #[test]
+    fn separate_triangles_lined_up_on_a_map_grid_are_filled_around() {
+        let p = |e: f64, n: f64| Vector3::new(500_000.0 + e, 6_900_000.0 + n, 10.0);
+        for shift in [-1.0, 0.0, 1.0, 50.0] {
+            let v = [p(20.0, 0.0), p(20.0, 10.0), p(30.0, 10.0), p(20.0 + shift, 20.0), p(30.0 + shift, 20.0), p(30.0 + shift, 30.0)];
+            let t = [[0, 2, 1], [3, 4, 5]];
+            let hidden = [false, false];
+            let mut doc = drawing();
+            let h = add_tin_surface_from_triangles(&mut doc, "S", &v, &t, &hidden, None).unwrap_or_else(|e| panic!("shift {shift}: {e:?}"));
+            let (tin, _) = read_back(&doc, h, "separate");
+            assert_eq!(drawn_set(&tin), given_set(&v, &t, &hidden), "shift {shift}");
+            assert_eq!(tin.triangles.len(), 2 * tin.vertices.len() - 6, "shift {shift}");
+        }
+    }
+
+    #[test]
+    fn feature_lines_are_breakline_sources() {
+        use super::super::site::{add_feature_line, add_feature_line_vertices, add_site, FeatureLineVertex};
+        use crate::classes::civil::TinLines;
+        let mut doc = CadDocument::new();
+        let site = add_site(&mut doc, "Site", "").unwrap();
+        let south = [Vector3::new(0.0, -5.0, 0.0), Vector3::new(10.0, -5.0, 1.0)];
+        let straight = add_feature_line(&mut doc, site, "South", &south, None).unwrap();
+        // A quarter circle of radius 10 about the origin, counterclockwise.
+        let bulge = (std::f64::consts::FRAC_PI_2 / 4.0).tan();
+        let arc = [
+            FeatureLineVertex { point: Vector3::new(10.0, 0.0, 0.0), bulge, elevation_point: false },
+            FeatureLineVertex { point: Vector3::new(0.0, 10.0, 4.0), bulge: 0.0, elevation_point: false },
+        ];
+        let arc = add_feature_line_vertices(&mut doc, site, "Arc", &arc, None).unwrap();
+        let def = TinDefinition {
+            operation: TinOperation::Breaklines(TinBreaklineType::Standard, TinLines { objects: 2, polylines: Vec::new(), mid_ordinate: 0.1, maximum_distance: 0.0, weeding_distance: 0.0, weeding_angle: 0.0 }),
+            texts: Vec::new(),
+            id: [0; 16],
+            sources: vec![straight.value(), arc.value()],
+        };
+        let out = with_source_geometry(&doc, &[def]).unwrap();
+        let TinOperation::Breaklines(_, l) = &out[0].operation else { panic!() };
+        assert_eq!(l.polylines[0], south.to_vec());
+        let pts = &l.polylines[1];
+        assert!(pts.len() > 3, "the arc is tessellated: {pts:?}");
+        for (k, p) in pts.iter().enumerate() {
+            assert!(((p.x * p.x + p.y * p.y).sqrt() - 10.0).abs() < 1e-9, "on the arc: {p:?}");
+            assert!(p.x >= -1e-9 && p.y >= -1e-9, "counterclockwise quarter: {p:?}");
+            let fraction = if k + 1 == pts.len() {
+                1.0
+            } else {
+                let step = 2.0 * (1.0_f64 - 0.1 / 10.0).acos();
+                k as f64 * step / std::f64::consts::FRAC_PI_2
+            };
+            assert!((p.z - 4.0 * fraction).abs() < 1e-9, "z along the arc: {p:?}");
+        }
+        for w in pts.windows(2) {
+            let half = ((w[1].x - w[0].x).powi(2) + (w[1].y - w[0].y).powi(2)).sqrt() / 2.0;
+            assert!(10.0 - (100.0 - half * half).sqrt() <= 0.1 + 1e-9, "mid-ordinate within 0.1");
+        }
+        // Coordinates Civil 3D 2027 returned for feature lines (acadrust#979).
+        for (authored, civil) in [(500000.9823216774, 500000.98232167726), (1500000.7402324784, 1500000.7402324788), (500004.03907070815, 500004.0390707082), (1500003.0561794476, 1500003.056179447)] {
+            assert_eq!(feature_line_plan(authored), civil);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn survey_crest_linked_breakline_resolves_both_rails() {
+    use crate::classes::civil::TinLines;
+
+    let mut doc = CadDocument::new();
+    let site = super::site::add_site(&mut doc, "Walls", "").unwrap();
+    let point = |x, y, z| Vector3::new(500_000.0 + x, 1_500_000.0 + y, z);
+    let toe = [point(0.0, 0.0, 0.0), point(8.0, 0.0, 0.0)];
+    let crest = [point(0.0, 0.01, 2.0), point(8.0, 0.01, 2.0)];
+    let definition = |operation, sources| TinDefinition {
+        operation, id: [0; 16], texts: vec![], sources,
+    };
+
+    let mut definitions = vec![definition(TinOperation::AddPoints(vec![
+        point(-2.0, -2.0, 0.0), point(10.0, -2.0, 0.0),
+        point(10.0, 2.0, 2.0), point(-2.0, 2.0, 2.0),
+    ]), vec![])];
+    for (name, rail) in [("Toe", toe), ("Crest", crest)] {
+        let line = super::site::add_feature_line(&mut doc, site, name, &rail, None).unwrap();
+        definitions.push(definition(TinOperation::Breaklines(
+            TinBreaklineType::Standard,
+            TinLines {
+                objects: 1, polylines: vec![], mid_ordinate: 0.1,
+                maximum_distance: 0.0, weeding_distance: 0.0, weeding_angle: 0.0,
+            },
+        ), vec![line.value()]));
+    }
+
+    let resolved = with_source_geometry(&doc, &definitions).unwrap();
+    // The rails resolve to the breaklines' points; building is the engine's.
+    let rails: Vec<Vec<Vector3>> = resolved[1..].iter().map(|d| match &d.operation {
+        TinOperation::Breaklines(_, lines) => lines.polylines.concat(),
+        _ => panic!("a breakline stays a breakline"),
+    }).collect();
+    for (rail, line) in [toe, crest].iter().zip(&rails) {
+        assert!(rail.iter().all(|p| line.iter().any(|q| (*q - *p).length() < 1e-8)), "missing rail vertex");
     }
 }

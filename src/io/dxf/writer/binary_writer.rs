@@ -15,6 +15,8 @@ pub struct DxfBinaryWriter<W: Write> {
     /// Stack buffer for formatting handles without heap allocation.
     hex_buf: [u8; 17],
     encoding: Option<crate::io::dxf::code_page::LegacyEncoding>,
+    /// R12: group codes are one byte.
+    short_codes: bool,
 }
 
 impl<W: Write> DxfBinaryWriter<W> {
@@ -26,7 +28,13 @@ impl<W: Write> DxfBinaryWriter<W> {
             writer,
             hex_buf: [0u8; 17],
             encoding: None,
+            short_codes: false,
         })
+    }
+
+    /// Write group codes as R12 does: one byte, or 255 and two bytes from 255 on.
+    pub(super) fn set_short_codes(&mut self) {
+        self.short_codes = true;
     }
 
     /// Select the declared code page for a pre-2007 DXF.
@@ -34,8 +42,15 @@ impl<W: Write> DxfBinaryWriter<W> {
         self.encoding = Some(encoding);
     }
 
-    /// Write a DXF code as 16-bit little-endian
+    /// Write a DXF code as 16-bit little-endian (one byte in R12)
     fn write_code(&mut self, code: i32) -> Result<()> {
+        if self.short_codes {
+            if let Ok(code @ 0..=254) = u8::try_from(code) {
+                self.writer.write_u8(code)?;
+                return Ok(());
+            }
+            self.writer.write_u8(255)?;
+        }
         self.writer.write_i16::<LittleEndian>(code as i16)?;
         Ok(())
     }
@@ -72,22 +87,25 @@ impl<W: Write> DxfBinaryWriter<W> {
 
         let invalid = || DxfError::Parse(format!("Invalid text value for binary DXF group {code}"));
         let text = value.trim();
+        let not_a_number = |e: &dyn std::fmt::Display| {
+            DxfError::Parse(format!("Invalid text value {text:?} for binary DXF group {code}: {e}"))
+        };
         match GroupCodeValueType::from_raw_code(code) {
             GroupCodeValueType::String | GroupCodeValueType::Handle => return Ok(false),
             GroupCodeValueType::Bool => {
-                self.write_bool(code, text.parse::<i64>().map_err(|_| invalid())? != 0)?
+                self.write_bool(code, text.parse::<i64>().map_err(|e| not_a_number(&e))? != 0)?
             }
             GroupCodeValueType::Byte | GroupCodeValueType::Int16 => {
-                self.write_i16(code, text.parse().map_err(|_| invalid())?)?
+                self.write_i16(code, text.parse().map_err(|e| not_a_number(&e))?)?
             }
             GroupCodeValueType::Int32 => {
-                self.write_i32(code, text.parse().map_err(|_| invalid())?)?
+                self.write_i32(code, text.parse().map_err(|e| not_a_number(&e))?)?
             }
             GroupCodeValueType::Int64 => {
-                self.write_i64(code, text.parse().map_err(|_| invalid())?)?
+                self.write_i64(code, text.parse().map_err(|e| not_a_number(&e))?)?
             }
             GroupCodeValueType::Double | GroupCodeValueType::Point3D => {
-                self.write_double(code, text.parse().map_err(|_| invalid())?)?
+                self.write_double(code, text.parse().map_err(|e| not_a_number(&e))?)?
             }
             GroupCodeValueType::BinaryData => {
                 if text.len() % 2 != 0 {
@@ -133,12 +151,12 @@ impl<W: Write> DxfBinaryWriter<W> {
             // Binary DXF stores Byte groups in the same two-byte slot as
             // Int16 groups (the reader follows this convention as well).
             GroupCodeValueType::Byte | GroupCodeValueType::Int16 => {
-                let v = i16::try_from(value).map_err(|_| too_big())?;
+                let v = i16::try_from(value).map_err(|_out_of_range| too_big())?;
                 self.write_code(code)?;
                 self.writer.write_i16::<LittleEndian>(v)?;
             }
             GroupCodeValueType::Int32 => {
-                let v = i32::try_from(value).map_err(|_| too_big())?;
+                let v = i32::try_from(value).map_err(|_out_of_range| too_big())?;
                 self.write_code(code)?;
                 self.writer.write_i32::<LittleEndian>(v)?;
             }
@@ -171,20 +189,9 @@ impl<W: Write> DxfStreamWriter for DxfBinaryWriter<W> {
             return Ok(());
         }
         self.write_code(code)?;
-        // Sanitize embedded newlines to DXF paragraph markers, matching the
-        // ASCII writer.  While binary DXF uses null-terminated strings (so raw
-        // newlines won't structurally break the file), many ACAD consumers
-        // still expect \P instead of literal line breaks in string values.
-        if value.contains('\n') || value.contains('\r') {
-            let sanitized = value
-                .replace("\r\n", "\\P")
-                .replace('\r', "\\P")
-                .replace('\n', "\\P");
-            self.write_null_string(&sanitized)?;
-        } else {
-            self.write_null_string(value)?;
-        }
-        Ok(())
+        // Binary DXF strings are null-terminated, so line breaks are kept as
+        // raw bytes, as AutoCAD writes them.
+        self.write_null_string(value)
     }
 
     fn write_xrecord_string(&mut self, code: i32, value: &str) -> Result<()> {
@@ -294,6 +301,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_text_that_is_not_a_number_is_named() {
+        let mut writer = DxfBinaryWriter::new(Vec::new()).unwrap();
+        let error = writer.write_typed_text(70, "99999").unwrap_err().to_string();
+        assert!(error.contains("\"99999\""), "{error}");
+        assert!(error.contains("too large"), "{error}");
+    }
+
+    #[test]
     fn test_binary_sentinel() {
         let mut buf = Vec::new();
         {
@@ -355,7 +370,8 @@ mod tests {
         let str_start = sentinel_len + 2;
         let str_end = buf[str_start..].iter().position(|&b| b == 0).unwrap() + str_start;
         let written = std::str::from_utf8(&buf[str_start..str_end]).unwrap();
-        assert_eq!(written, "Hello\\PWorld\\PFoo\\PBar");
+        // Binary strings are null-terminated: line breaks are kept as AutoCAD writes them.
+        assert_eq!(written, "Hello\r\nWorld\nFoo\rBar");
     }
 
     #[test]
@@ -399,7 +415,7 @@ mod tests {
     #[test]
     fn nul_filtering_preserves_each_string_paths_newline_behavior() {
         for (xrecord, expected_string) in [
-            (false, b"one\\Ptwo\\Pthree".as_slice()),
+            (false, b"one\r\ntwo\nthree".as_slice()),
             (true, b"one\r\ntwo\nthree".as_slice()),
         ] {
             let mut writer = DxfBinaryWriter::new(Vec::new()).unwrap();
@@ -433,14 +449,14 @@ mod overflow_tests {
     fn a_value_too_big_for_a_16_bit_group_is_an_error() {
         assert!(writer().write_i32(73, 70_000).is_err());
         assert!(writer().write_i64(73, i64::from(i16::MIN) - 1).is_err());
-        assert!(writer().write_i16(73, i16::MAX).is_ok());
+        writer().write_i16(73, i16::MAX).unwrap();
     }
 
     /// Groups 90-99 are 32-bit.
     #[test]
     fn a_value_too_big_for_a_32_bit_group_is_an_error() {
         assert!(writer().write_i64(90, i64::from(i32::MAX) + 1).is_err());
-        assert!(writer().write_i64(90, i64::from(i32::MIN)).is_ok());
+        writer().write_i64(90, i64::from(i32::MIN)).unwrap();
     }
 
     /// Groups 290-299 are one byte holding a flag.
@@ -448,8 +464,8 @@ mod overflow_tests {
     fn a_value_that_is_not_a_flag_is_an_error_in_a_one_byte_group() {
         assert!(writer().write_i32(290, 2).is_err());
         assert!(writer().write_i32(290, 257).is_err());
-        assert!(writer().write_i32(290, 1).is_ok());
-        assert!(writer().write_bool(290, true).is_ok());
+        writer().write_i32(290, 1).unwrap();
+        writer().write_bool(290, true).unwrap();
     }
 
     /// A value that fits keeps the width the code fixes.

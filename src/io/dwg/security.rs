@@ -72,6 +72,7 @@ pub fn md5(data: &[u8]) -> [u8; 16] {
                 16..=31 => ((dd & bb) | ((!dd) & cc), (5 * i + 1) % 16),
                 32..=47 => (bb ^ cc ^ dd, (3 * i + 5) % 16),
                 48..=63 => (cc ^ (bb | (!dd)), (7 * i) % 16),
+                #[expect(clippy::unreachable, reason = "`i` runs from 0 to 63")]
                 _ => unreachable!(),
             };
             let temp = dd;
@@ -322,6 +323,6 @@ mod tests {
         assert_eq!(key_lower.len(), 7);
 
         // Wrong password must fail
-        assert!(sec.derive_key("wrong_password").is_err());
+        sec.derive_key("wrong_password").unwrap_err();
     }
 }

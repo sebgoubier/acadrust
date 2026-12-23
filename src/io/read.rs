@@ -12,10 +12,10 @@ pub enum SourceFormat {
 }
 
 impl std::fmt::Display for SourceFormat {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Dwg => formatter.write_str("DWG"),
-            Self::Dxf => formatter.write_str("DXF"),
+            Self::Dwg => f.write_str("DWG"),
+            Self::Dxf => f.write_str("DXF"),
         }
     }
 }
@@ -33,15 +33,15 @@ pub enum ReadStage {
 }
 
 impl std::fmt::Display for ReadStage {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::FileHeader => formatter.write_str("file-header"),
-            Self::Classes => formatter.write_str("classes"),
-            Self::Header => formatter.write_str("header"),
-            Self::Handles => formatter.write_str("handles"),
-            Self::Objects => formatter.write_str("objects"),
-            Self::RecordStream => formatter.write_str("record-stream"),
-            Self::Section => formatter.write_str("section"),
+            Self::FileHeader => f.write_str("file-header"),
+            Self::Classes => f.write_str("classes"),
+            Self::Header => f.write_str("header"),
+            Self::Handles => f.write_str("handles"),
+            Self::Objects => f.write_str("objects"),
+            Self::RecordStream => f.write_str("record-stream"),
+            Self::Section => f.write_str("section"),
         }
     }
 }
@@ -108,9 +108,20 @@ pub struct ReadStats {
     pub recovery_mode: bool,
     pub stream_completed: bool,
     pub source_sections: usize,
+    /// Records the source declares (DWG: entries of the handle map).
     pub source_records: usize,
+    /// Records decoded into an entity, object or table record of their own.
     pub decoded_source_records: usize,
+    /// Records that could not be read or decoded and were dropped.
     pub skipped_source_records: usize,
+    /// DWG: records read into another record or into document state rather
+    /// than kept on their own (table control objects, polyline vertices and
+    /// SEQENDs, block attributes, records that only set document values).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub consumed_source_records: usize,
+    /// DWG: records of unused object types, ignored by design.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub ignored_source_records: usize,
     pub output_entities: usize,
     pub output_objects: usize,
     pub output_table_records: usize,
@@ -142,6 +153,8 @@ impl ReadStats {
             source_records,
             decoded_source_records,
             skipped_source_records,
+            consumed_source_records: 0,
+            ignored_source_records: 0,
             output_entities: document.entities().count(),
             output_objects: document.objects.len(),
             output_table_records: document.layers.iter().count()

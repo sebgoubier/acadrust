@@ -76,7 +76,7 @@ fn shape_file_style_has_no_dxf_name() {
 fn underlay_definitions_keep_reactor_back_references() {
     use acadrust::objects::ObjectType;
     let mut doc = CadDocument::with_version(DxfVersion::AC1021);
-    let mut definition = acadrust::objects::UnderlayDefinition::dwf("test.dwf", "Model");
+    let mut definition = UnderlayDefinition::dwf("test.dwf", "Model");
     definition.handle = doc.allocate_handle();
     definition.owner_handle = doc.header.named_objects_dict_handle;
     let def_handle = definition.handle;
@@ -87,15 +87,14 @@ fn underlay_definitions_keep_reactor_back_references() {
     {
         root.add_entry("UNDERLAY_TEST", def_handle);
     }
-    let mut underlay = Underlay::new(acadrust::entities::underlay::UnderlayType::Dwf);
+    let mut underlay = Underlay::new(UnderlayType::Dwf);
     underlay.definition_handle = def_handle;
     let handle = doc.add_entity(EntityType::Underlay(underlay)).unwrap();
     let loaded = DxfReader::from_reader(Cursor::new(DxfWriter::new(&doc).write_to_vec().unwrap()))
         .unwrap()
         .read()
         .unwrap();
-    let ObjectType::UnderlayDefinition(definition) = loaded.objects.get(&def_handle).unwrap()
-    else {
+    let ObjectType::UnderlayDefinition(definition) = &loaded.objects[&def_handle] else {
         panic!()
     };
     assert_eq!(definition.reactors, vec![handle]);
@@ -103,7 +102,7 @@ fn underlay_definitions_keep_reactor_back_references() {
         definition.owner_handle,
         doc.header.named_objects_dict_handle
     );
-    let ObjectType::UnderlayDefinition(source) = doc.objects.get(&def_handle).unwrap() else {
+    let ObjectType::UnderlayDefinition(source) = &doc.objects[&def_handle] else {
         panic!()
     };
     assert!(source.reactors.is_empty());
@@ -198,16 +197,13 @@ fn r2007_mleader_and_table_styles_remain_reachable() {
         .read()
         .unwrap();
     for name in ["ACAD_MLEADERSTYLE", "ACAD_TABLESTYLE"] {
-        let acadrust::objects::ObjectType::Dictionary(root) = decoded
-            .objects
-            .get(&decoded.header.named_objects_dict_handle)
-            .unwrap()
+        let acadrust::objects::ObjectType::Dictionary(root) =
+            &decoded.objects[&decoded.header.named_objects_dict_handle]
         else {
             panic!()
         };
         let dictionary = root.get(name).unwrap();
-        let acadrust::objects::ObjectType::Dictionary(styles) =
-            decoded.objects.get(&dictionary).unwrap()
+        let acadrust::objects::ObjectType::Dictionary(styles) = &decoded.objects[&dictionary]
         else {
             panic!()
         };
@@ -427,11 +423,11 @@ fn old_dwg_modelers_select_compatible_sat_or_sab() {
                 assert_eq!(record.tokens.len(), 8);
                 assert!(matches!(
                     record.tokens[1],
-                    acadrust::entities::acis::SatToken::Pointer(_)
+                    acis::SatToken::Pointer(_)
                 ));
                 assert!(matches!(
                     record.tokens[3],
-                    acadrust::entities::acis::SatToken::Pointer(_)
+                    acis::SatToken::Pointer(_)
                 ));
             }
         }
@@ -540,6 +536,7 @@ fn arc_text_numeric_strings_roundtrip_in_every_dwg_version() {
         let info = input.read_file_header().unwrap();
         let mut handles =
             read_handles(&input.get_section_buffer("AcDb:Handles", &info).unwrap()).unwrap();
+        #[expect(clippy::iter_over_hash_type, reason = "each value is changed on its own")]
         for offset in handles.values_mut() {
             *offset -= info.objects_base_offset;
         }

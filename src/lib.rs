@@ -225,8 +225,9 @@
 //! R13 or later. Compatibility results describe tested fixtures and CAD-engine
 //! audits rather than a guarantee for every possible drawing.
 
-#![allow(missing_docs)]
+#![expect(missing_docs, reason = "many public items have no doc comment yet")]
 #![warn(rustdoc::missing_crate_level_docs)]
+#![cfg_attr(test, expect(clippy::string_slice, reason = "a test that cuts a character fails, as an index or an unwrap does"))]
 
 pub mod classes;
 pub mod compound_file;
@@ -243,6 +244,7 @@ pub mod notification;
 pub mod objects;
 pub mod plot_style;
 pub mod sheet_set;
+pub mod shx;
 pub mod tables;
 pub mod types;
 pub mod vba;
@@ -264,7 +266,7 @@ pub use entities::{
     Arc, CheckedProxyGraphicRecord, CheckedProxyGraphics, Circle, Ellipse, EmbeddedEntity, Entity,
     EntityType, Line, LwPolyline, MText, Point, Polyline, ProxyGraphicCommand, ProxyGraphicError,
     ProxyGraphicErrorReason, ProxyGraphicRecord, ProxyGraphics, ProxyLegacyText,
-    ProxyLegacyTextStyle, ProxyStyledUnicodeText, ProxyUnicodeText, Spline, Text,
+    ProxyLegacyTextStyle, ProxyLwPolyline, ProxyStyledUnicodeText, ProxyUnicodeText, Spline, Text,
 };
 
 // Re-export table types
@@ -275,8 +277,10 @@ pub use tables::{
 
 // Re-export document
 pub use document::{
-    BlockGraph, CadDocument, FileDependency, HandleReservation, HandleReservationError,
-    HandleReservationIter, Preview, PreviewFormat, SemanticEntityV1, SemanticInventoryV1,
+    BlockGraph, CadDocument, FileDependency, GeoAxis, GeoCoordinateSystem,
+    GeoCoordinateSystemKind, HandleReservation, HandleReservationError,
+    HandleReservationIter, InvertedClip, Preview, PreviewFormat, SemanticEntityV1,
+    SemanticInventoryV1,
     SemanticNodeV1, SemanticObjectV1, SemanticPartV1, SemanticReferenceV1,
     SemanticRelationshipKindV1, SemanticTableRecordV1, SolidHistoryGraph,
     SEMANTIC_INVENTORY_VERSION,

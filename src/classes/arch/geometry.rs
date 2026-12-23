@@ -173,6 +173,12 @@ pub(crate) struct NativePlanFrame {
     pub body: DwgMergedReader,
 }
 
+/// A wall's plan frame. Schema 568 walls lay out the frame and the class fields
+/// the same way as schema 569 ones.
+pub(crate) fn wall_plan_frame(data: &ArchEntityData) -> Option<NativePlanFrame> {
+    native_plan_frame(data, 569).or_else(|| native_plan_frame(data, 568))
+}
+
 /// Decode the shared AecDbEntity placement prefix and leave the reader at its class fields.
 /// The tag follows [`read_entity_tag`](super::decode::read_entity_tag): a zero flag
 /// byte stores the local box before the frame.
@@ -193,7 +199,7 @@ pub(crate) fn native_plan_frame(data: &ArchEntityData, schema: i16) -> Option<Na
         return None;
     }
     let flag = reader.read_byte();
-    let _ = reader.read_bit();
+    reader.read_bit();
     if flag == 0 {
         // Local box: corner and three edges, then a bit.
         for _ in 0..12 {
@@ -201,7 +207,7 @@ pub(crate) fn native_plan_frame(data: &ArchEntityData, schema: i16) -> Option<Na
                 return None;
             }
         }
-        let _ = reader.read_bit();
+        reader.read_bit();
     }
     if reader.read_bit_short() != marker {
         return None;
@@ -266,7 +272,7 @@ pub(crate) struct StraightWallFields {
 /// bit short 2, one more group (from R2010), the marker and the baseline length.
 /// Compact zero/one doubles retain their encoded size when edited.
 pub(crate) fn find_straight_wall_fields(data: &ArchEntityData) -> Option<StraightWallFields> {
-    let frame = native_plan_frame(data, 569)?;
+    let frame = wall_plan_frame(data)?;
     let marker = frame.marker;
     let mut reader = frame.body;
     reader.read_handle();

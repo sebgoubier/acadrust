@@ -5,7 +5,7 @@
 //! preambles, extended-data emission, and handle-map registration.
 
 use crate::io::dwg::crc;
-use crate::io::dwg::dwg_reference_type::DwgReferenceType;
+use crate::io::dwg::dwg_reference_type::{DwgReferenceType, HandleRefForm};
 use crate::types::{Color, Handle, Transparency};
 
 use super::DwgObjectWriter;
@@ -144,7 +144,7 @@ pub const OBJ_DWFDEFINITION: i16 = 0x88; // 136 (class-based; sentinel fallback)
 pub const OBJ_DGNDEFINITION: i16 = 0x89; // 137 (class-based; sentinel fallback)
 
 // ── Methods on DwgObjectWriter ──────────────────────────────────────
-impl<'a> DwgObjectWriter<'a> {
+impl DwgObjectWriter<'_> {
     // ── register_object ─────────────────────────────────────────────
     /// Finalise the current object record in `self.writer` and append it
     /// to the output stream, recording the handle→offset mapping.
@@ -278,6 +278,42 @@ impl<'a> DwgObjectWriter<'a> {
         }
 
         // No need to reset writer — we didn't use it
+    }
+
+    /// The bytes and handle-stream bit count of the record `write` registers
+    /// for `handle`, `None` when it registers none.
+    pub(crate) fn encode_record(
+        &mut self,
+        handle: Handle,
+        write: impl FnOnce(&mut Self),
+    ) -> Option<(Vec<u8>, i64)> {
+        let known = self.handle_map.len();
+        write(self);
+        let (_, start) = *(self.handle_map.get(known..)?.iter())
+            .find(|(written, _)| *written == handle.value())?;
+        let mut record = self.output.get(start as usize..)?;
+        let mut size = 0usize;
+        for shift in (0..).step_by(15) {
+            let (word, rest) = record.split_first_chunk::<2>()?;
+            let word = u16::from_le_bytes(*word);
+            record = rest;
+            size |= usize::from(word & 0x7FFF) << shift;
+            if word & 0x8000 == 0 {
+                break;
+            }
+        }
+        let mut handle_bits = 0i64;
+        if self.version.r2010_plus() {
+            for shift in (0..).step_by(7) {
+                let (byte, rest) = record.split_first()?;
+                record = rest;
+                handle_bits |= i64::from(byte & 0x7F) << shift;
+                if byte & 0x80 == 0 {
+                    break;
+                }
+            }
+        }
+        Some((record.get(..size)?.to_vec(), handle_bits))
     }
 
     // ── write_common_data ───────────────────────────────────────────
@@ -760,6 +796,37 @@ impl<'a> DwgObjectWriter<'a> {
             false,
             None,
             false,
+            None,
+        );
+    }
+
+    /// As [`Self::write_common_non_entity_data_eed`], but the owner
+    /// reference is written in `owner_form`, the form the record's own
+    /// bytes used (see [`HandleRefForm`]); `None` keeps the crate's
+    /// present choice, the absolute soft pointer. The civil rewrite keeps
+    /// the records it touches on their captured owner chunks.
+    pub(super) fn write_common_non_entity_data_owner_formed(
+        &mut self,
+        type_code: i16,
+        handle: Handle,
+        owner_handle: Handle,
+        reactors: &[Handle],
+        xdictionary_handle: &Option<Handle>,
+        extra_eed: Vec<(u64, Vec<u8>)>,
+        owner_form: Option<HandleRefForm>,
+    ) {
+        self.write_common_non_entity_data_eed_internal(
+            type_code,
+            handle,
+            owner_handle,
+            reactors,
+            xdictionary_handle,
+            extra_eed,
+            false,
+            false,
+            None,
+            false,
+            owner_form,
         );
     }
 
@@ -786,6 +853,7 @@ impl<'a> DwgObjectWriter<'a> {
             false,
             None,
             true,
+            None,
         );
     }
 
@@ -808,10 +876,14 @@ impl<'a> DwgObjectWriter<'a> {
             false,
             None,
             false,
+            None,
         );
     }
 
     /// Write common fields that are fully represented by the typed object.
+    /// `owner_form` is the reference form the record's own bytes used for the
+    /// owner (see [`HandleRefForm`]); `None` keeps the crate's present
+    /// choice, the absolute soft pointer.
     pub(super) fn write_complete_non_entity_data(
         &mut self,
         type_code: i16,
@@ -821,6 +893,7 @@ impl<'a> DwgObjectWriter<'a> {
         xdictionary_handle: &Option<Handle>,
         extra_eed: Vec<(u64, Vec<u8>)>,
         has_ds_data: bool,
+        owner_form: Option<HandleRefForm>,
     ) {
         self.write_common_non_entity_data_eed_internal(
             type_code,
@@ -833,6 +906,7 @@ impl<'a> DwgObjectWriter<'a> {
             true,
             Some(has_ds_data),
             false,
+            owner_form,
         );
     }
 
@@ -848,6 +922,7 @@ impl<'a> DwgObjectWriter<'a> {
         complete_common: bool,
         has_ds_data_override: Option<bool>,
         replace_extra: bool,
+        owner_form: Option<HandleRefForm>,
     ) {
         // ── writeCommonData portion ──
 
@@ -935,6 +1010,17 @@ impl<'a> DwgObjectWriter<'a> {
         if relative_owner && !effective_owner.is_null() {
             self.writer
                 .write_handle_relative(handle.value(), effective_owner.value());
+        } else if let Some(form) = owner_form.filter(|_| !effective_owner.is_null()) {
+            // The form the record's own bytes used for the owner: the same
+            // code, the offset recomputed from the current pair (an
+            // unchanged record re-encodes byte for byte; a remapped record
+            // handle keeps the owner pointing at the same target).
+            self.writer.write_handle_with_form(
+                DwgReferenceType::SoftPointer,
+                handle.value(),
+                effective_owner.value(),
+                form,
+            );
         } else {
             self.writer
                 .write_handle(DwgReferenceType::SoftPointer, effective_owner.value());
@@ -1182,7 +1268,7 @@ impl<'a> DwgObjectWriter<'a> {
             self.writer.write_bit_short(raw_bytes.len() as i16);
             // Application handle — always in main stream (HardPointer reference type)
             self.writer.main_mut().write_handle(
-                crate::io::dwg::dwg_reference_type::DwgReferenceType::HardPointer,
+                DwgReferenceType::HardPointer,
                 *app_handle,
             );
             // Raw xdata bytes — to main stream byte-for-byte

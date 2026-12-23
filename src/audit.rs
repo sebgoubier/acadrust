@@ -4,7 +4,7 @@
 //! indexes and identities when the intended result is unambiguous; duplicate
 //! handles and uncertain references remain visible in the report.
 
-use crate::document::CadDocument;
+use crate::document::{in_key_order, CadDocument};
 use crate::entities::EntityType;
 use crate::objects::ObjectType;
 use crate::tables::TableEntry;
@@ -35,6 +35,14 @@ pub enum AuditIssueCode {
     InvalidHandleSeed,
     StaleTableKey,
     UnsupportedRecord,
+    /// A symbol-table entry that must be named has no name.
+    EmptyName,
+    /// The header's current layer (`$CLAYER`) names no layer by its name
+    /// or by its handle.
+    UnresolvedCurrentLayer,
+    /// A decoded XDATA record has a group 1002 value other than `{` or `}`,
+    /// a `}` with no open list, or a list left open.
+    MalformedXDataList,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -154,6 +162,10 @@ pub enum RepairAction {
     RepairBlockOwners { count: usize },
     ClearAttributeDefinitionFlags { count: usize },
     SynchronizeHandleAllocator,
+    /// Block references whose block has no block record were erased.
+    RemoveDanglingInserts { count: usize },
+    /// Application IDs with no name, and nothing using them, were removed.
+    RemoveUnnamedAppIds { count: usize },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -373,13 +385,43 @@ impl CadDocument {
         let mut handles: HashMap<Handle, Vec<AuditLocation>> = HashMap::new();
         table_handles(self, &mut handles, &mut report);
 
+        for app in self.app_ids.iter().filter(|app| app.name.trim().is_empty()) {
+            let used = self.app_id_in_use(app.handle);
+            report.issue(
+                AuditIssueCode::EmptyName,
+                AuditSeverity::Error,
+                AuditLocation::TableEntry {
+                    table: "APPID".to_string(),
+                    name: app.name.clone(),
+                    handle: app.handle,
+                },
+                Some(app.handle),
+                if used {
+                    "APPID entry has no name and extended data uses it"
+                } else {
+                    "APPID entry has no name"
+                },
+                !used,
+            );
+        }
+
         for entity in &self.entities {
             let handle = entity.common().handle;
             let location = AuditLocation::Entity { handle };
             report.scanned_records += 1;
             report.scanned_entities += 1;
             add_handle(&mut handles, &mut report, handle, location.clone());
-            audit_entity(entity, location, &mut report);
+            audit_entity(entity, location.clone(), &mut report);
+            if self.is_dangling_insert(entity) {
+                report.issue(
+                    AuditIssueCode::DanglingReference,
+                    AuditSeverity::Error,
+                    location,
+                    Some(handle),
+                    "block reference names a block with no block record",
+                    true,
+                );
+            }
             // Attributes and the SEQEND live inside their insert, but other
             // records (extension dictionaries, reactors) still name them.
             if let EntityType::Insert(insert) = entity.as_ref() {
@@ -398,7 +440,8 @@ impl CadDocument {
                 }
             }
         }
-        for (key, object) in &self.objects {
+        let objects = in_key_order(&self.objects);
+        for &(key, object) in &objects {
             report.scanned_records += 1;
             report.scanned_objects += 1;
             let location = AuditLocation::Object { handle: *key };
@@ -447,7 +490,7 @@ impl CadDocument {
             .chain(controls)
             .filter(|handle| !handle.is_null())
             .collect();
-        for key in self.objects.keys().copied() {
+        for &(&key, _) in &objects {
             if let Some(owner) = self.object_owner(key) {
                 if !known_reference(&known, owner) {
                     report.issue(
@@ -464,7 +507,7 @@ impl CadDocument {
                 }
             }
         }
-        for (owner, target) in &self.xdic_by_handle {
+        for (owner, target) in in_key_order(&self.xdic_by_handle) {
             if !known_reference(&known, *target) {
                 report.issue(
                     AuditIssueCode::DanglingReference,
@@ -479,7 +522,7 @@ impl CadDocument {
                 );
             }
         }
-        for (owner, targets) in &self.reactors_by_handle {
+        for (owner, targets) in in_key_order(&self.reactors_by_handle) {
             for target in targets {
                 if !known_reference(&known, *target) {
                     report.issue(
@@ -525,7 +568,7 @@ impl CadDocument {
             }
         }
         // Derived entity index must point back to the exact entity slot.
-        for (index_handle, index) in &self.entity_index {
+        for (index_handle, index) in in_key_order(&self.entity_index) {
             let valid = self
                 .entities
                 .get(*index)
@@ -672,7 +715,7 @@ impl CadDocument {
             }
         }
 
-        for (key, object) in &self.objects {
+        for &(key, object) in &objects {
             if let ObjectType::Dictionary(dictionary) = object {
                 for (_, target) in &dictionary.entries {
                     if !known_reference(&known, *target) {
@@ -710,7 +753,7 @@ impl CadDocument {
 
         // An object owned by a dictionary or a field must be listed by that
         // owner; CAD auditors report such orphans (e.g. AcDbField).
-        for key in self.objects.keys() {
+        for &(key, _) in &objects {
             let Some(owner) = self.object_owner(*key) else { continue };
             let listed = match self.objects.get(&owner) {
                 Some(ObjectType::Dictionary(d)) => d.entries.iter().any(|(_, t)| t == key),
@@ -781,7 +824,7 @@ impl CadDocument {
                 owners.insert(common.handle, common.owner_handle);
             }
         }
-        for (handle, object) in &self.objects {
+        for &(handle, object) in &objects {
             let owner = match object {
                 ObjectType::Dictionary(value) => value.owner,
                 ObjectType::DictionaryWithDefault(value) => value.owner,
@@ -793,7 +836,7 @@ impl CadDocument {
                 owners.insert(*handle, owner);
             }
         }
-        for start in owners.keys().copied() {
+        for (&start, _) in in_key_order(&owners) {
             let mut seen = HashSet::new();
             let mut current = start;
             while let Some(next) = owners.get(&current).copied() {
@@ -812,6 +855,29 @@ impl CadDocument {
             }
         }
         report
+    }
+
+    /// An insert whose block has no record draws nothing. A reader that meets
+    /// a block handle it cannot resolve leaves a made-up `*U<handle>` name.
+    fn is_dangling_insert(&self, entity: &EntityType) -> bool {
+        matches!(entity, EntityType::Insert(insert)
+            if self.block_records.get(&insert.block_name).is_none())
+    }
+
+    /// Whether any extended data points at this application ID, by handle as
+    /// read from DWG or by its (empty) name.
+    fn app_id_in_use(&self, app: Handle) -> bool {
+        let raw = |blocks: &[(u64, Vec<u8>)]| blocks.iter().any(|(id, _)| *id == app.value());
+        let data = |data: &crate::xdata::ExtendedData| {
+            raw(&data.raw_dwg_eed)
+                || data.records().iter().any(|record| record.application_name.trim().is_empty())
+        };
+        self.entities().any(|entity| data(&entity.common().extended_data))
+            || self.object_xdata.values().any(data)
+            || self.eed_by_handle.values().any(|blocks| raw(blocks))
+            || self.objects.values().any(|object| {
+                matches!(object, ObjectType::Field(field) if data(&field.xdata))
+            })
     }
 
     fn block_has_attdef(&self, block: &crate::tables::BlockRecord) -> bool {
@@ -997,6 +1063,39 @@ impl CadDocument {
                 count: self.entity_index.len(),
             });
         }
+        let dangling: Vec<Handle> = self
+            .entities()
+            .filter(|entity| self.is_dangling_insert(entity))
+            .map(|entity| entity.common().handle)
+            .collect();
+        let mut erased = HashSet::new();
+        for handle in dangling {
+            // A duplicated handle can name another record: only erase the insert.
+            if self.get_entity(handle).is_some_and(|entity| self.is_dangling_insert(entity)) {
+                self.remove_entity(handle);
+                erased.insert(handle);
+            }
+        }
+        if !erased.is_empty() {
+            // `remove_entity` leaves the handle in its block's membership list.
+            for block in self.block_records.iter_mut() {
+                block.entity_handles.retain(|handle| !erased.contains(handle));
+            }
+            actions.push(RepairAction::RemoveDanglingInserts { count: erased.len() });
+        }
+        let unnamed: Vec<String> = self
+            .app_ids
+            .iter()
+            .filter(|app| app.name.trim().is_empty() && !self.app_id_in_use(app.handle))
+            .map(|app| app.name.clone())
+            .collect();
+        let removed = unnamed
+            .iter()
+            .filter(|name| self.app_ids.remove(name).is_some())
+            .count();
+        if removed > 0 {
+            actions.push(RepairAction::RemoveUnnamedAppIds { count: removed });
+        }
         if before.count(AuditIssueCode::InvalidHandleSeed) > 0 || !actions.is_empty() {
             self.synchronize_handle_allocator();
             actions.push(RepairAction::SynchronizeHandleAllocator);
@@ -1012,10 +1111,97 @@ impl CadDocument {
     }
 }
 
+impl CadDocument {
+    /// Read-only checks a caller can run before export, next to [`audit`].
+    ///
+    /// Reports, without changing the document:
+    /// - [`AuditIssueCode::UnresolvedCurrentLayer`] once, when neither the
+    ///   header's current layer name (ASCII case ignored) nor its handle
+    ///   identifies a layer; the writers would fall back to layer `0`.
+    /// - [`AuditIssueCode::MalformedXDataList`] for each top-level entity's
+    ///   decoded XDATA record whose group 1002 values are not balanced `{`/`}`
+    ///   lists, with the application name and the value index. Raw DWG EED is
+    ///   not inspected.
+    ///
+    /// [`audit`]: CadDocument::audit
+    pub fn audit_header_and_xdata(&self) -> AuditReport {
+        let mut report = AuditReport::default();
+        let header = &self.header;
+        let by_name = self.layers.get(&header.current_layer_name).is_some();
+        let by_handle = header.current_layer_handle.is_valid()
+            && self
+                .layers
+                .iter()
+                .any(|layer| layer.handle == header.current_layer_handle);
+        if !by_name && !by_handle {
+            report.issue(
+                AuditIssueCode::UnresolvedCurrentLayer,
+                AuditSeverity::Warning,
+                AuditLocation::Document,
+                (!header.current_layer_handle.is_null()).then_some(header.current_layer_handle),
+                format!(
+                    "current layer $CLAYER \"{}\" (handle {:X}) names no layer",
+                    header.current_layer_name,
+                    header.current_layer_handle.value()
+                ),
+                false,
+            );
+        }
+        for entity in &self.entities {
+            let handle = entity.common().handle;
+            report.scanned_records += 1;
+            report.scanned_entities += 1;
+            for record in entity.common().extended_data.records() {
+                xdata_lists(handle, record, &mut report);
+            }
+        }
+        report
+    }
+}
+
+fn xdata_lists(
+    handle: Handle,
+    record: &crate::xdata::ExtendedDataRecord,
+    report: &mut AuditReport,
+) {
+    let app = &record.application_name;
+    let mut open = Vec::new();
+    let mut flag = |index: usize, what: String| {
+        report.issue(
+            AuditIssueCode::MalformedXDataList,
+            AuditSeverity::Warning,
+            AuditLocation::Entity { handle },
+            Some(handle),
+            format!("XDATA of \"{app}\", value {index}: {what}"),
+            false,
+        );
+    };
+    for (index, value) in record.values.iter().enumerate() {
+        let crate::xdata::XDataValue::ControlString(token) = value else {
+            continue;
+        };
+        match token.as_str() {
+            "{" => open.push(index),
+            "}" => {
+                if open.pop().is_none() {
+                    flag(index, "\"}\" closes no list".to_string());
+                }
+            }
+            other => flag(
+                index,
+                format!("group 1002 holds {other:?}, not \"{{\" or \"}}\""),
+            ),
+        }
+    }
+    for index in open {
+        flag(index, "\"{\" is never closed".to_string());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::entities::{EntityType, Line};
+    use crate::entities::Line;
 
     #[test]
     fn new_document_audits_clean() {
@@ -1026,7 +1212,7 @@ mod tests {
             document.audit().issues
         );
         let before = document.clone();
-        let _ = document.audit();
+        document.audit();
         assert_eq!(document, before);
     }
 
@@ -1133,5 +1319,92 @@ mod tests {
         assert!(
             matches!(document.objects.get(&handle), Some(ObjectType::Dictionary(value)) if value.get("Missing") == Some(Handle::new(0xFFFF)))
         );
+    }
+
+    fn block_record(document: &mut CadDocument, name: &str) -> Handle {
+        let handle = document.allocate_handle();
+        let mut record = crate::tables::BlockRecord::new(name);
+        record.handle = handle;
+        document.block_records.add(record).expect("block record");
+        handle
+    }
+
+    fn insert(block: &str, owner: Handle) -> EntityType {
+        let mut insert = crate::entities::Insert::new(block, crate::types::Vector3::new(0.0, 0.0, 0.0));
+        insert.common.owner_handle = owner;
+        EntityType::Insert(insert)
+    }
+
+    #[test]
+    fn insert_of_a_missing_block_is_reported() {
+        let mut document = CadDocument::new();
+        let handle = document.add_entity(insert("NOT_THERE", Handle::NULL)).expect("insert");
+        let report = document.audit();
+        assert!(report.issues.iter().any(|issue| {
+            issue.code == AuditIssueCode::DanglingReference
+                && issue.severity == AuditSeverity::Error
+                && issue.handle == Some(handle)
+        }));
+    }
+
+    #[test]
+    fn insert_of_a_defined_block_audits_clean() {
+        let mut document = CadDocument::new();
+        block_record(&mut document, "PIT");
+        document.add_entity(insert("pit", Handle::NULL)).expect("insert");
+        assert!(document.audit().is_clean(), "{:?}", document.audit().issues);
+    }
+
+    #[test]
+    fn repair_removes_inserts_of_missing_blocks_and_nothing_else() {
+        let mut document = CadDocument::new();
+        let line = document.add_entity(EntityType::Line(Line::new())).expect("line");
+        let in_model = document.add_entity(insert("NOT_THERE", Handle::NULL)).expect("insert");
+        let block = block_record(&mut document, "OUTER");
+        let nested = document.add_entity(insert("*U0", block)).expect("nested insert");
+        let report = document.repair();
+        assert!(report.after.is_clean(), "{:?}", report.after.issues);
+        assert!(document.get_entity(in_model).is_none());
+        assert!(document.get_entity(nested).is_none());
+        assert!(document.get_entity(line).is_some());
+        assert!(document.repair().actions.is_empty());
+    }
+
+    fn app_id(document: &mut CadDocument, name: &str) -> Handle {
+        let handle = document.allocate_handle();
+        let mut app = crate::tables::AppId::new(name);
+        app.handle = handle;
+        document.app_ids.add(app).expect("app id");
+        handle
+    }
+
+    #[test]
+    fn unnamed_app_id_is_reported_and_removed_when_unused() {
+        let mut document = CadDocument::new();
+        let handle = app_id(&mut document, "");
+        assert!(document.audit().issues.iter().any(|issue| matches!(
+            &issue.location,
+            AuditLocation::TableEntry { table, handle: h, .. } if table == "APPID" && *h == handle
+        )));
+        let report = document.repair();
+        assert!(report.after.is_clean(), "{:?}", report.after.issues);
+        assert!(document.app_ids.iter().all(|app| !app.name.is_empty()));
+    }
+
+    #[test]
+    fn unnamed_app_id_still_in_use_is_kept() {
+        let mut document = CadDocument::new();
+        let handle = app_id(&mut document, "");
+        let line = document.add_entity(EntityType::Line(Line::new())).expect("line");
+        document
+            .get_entity_mut(line)
+            .expect("line")
+            .common_mut()
+            .extended_data
+            .raw_dwg_eed
+            .push((handle.value(), vec![0]));
+        let report = document.repair();
+        assert!(document.app_ids.iter().any(|app| app.name.is_empty()));
+        assert!(!report.unresolved.is_empty());
     }
 }

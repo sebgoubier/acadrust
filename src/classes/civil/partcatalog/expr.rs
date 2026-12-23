@@ -66,10 +66,8 @@ pub fn format_number(value: f64, decimals: u32) -> String {
     }
     let mut out = String::from(sign);
     out.push_str(&grouped);
-    if let Some(mut f) = fraction {
-        while f.ends_with('0') {
-            f = &f[..f.len() - 1];
-        }
+    if let Some(f) = fraction {
+        let f = f.trim_end_matches('0');
         if !f.is_empty() {
             out.push('.');
             out.push_str(f);
@@ -122,7 +120,7 @@ fn tokens(s: &str) -> Result<Vec<Tok>, DxfError> {
                 i += 1;
             }
             let t: String = c[st..i].iter().collect();
-            out.push(Tok::Num(t.parse().map_err(|_| fail(format!("number {t}")))?));
+            out.push(Tok::Num(t.parse().map_err(|_not_a_number| fail(format!("number {t}")))?));
         } else if ch.is_alphabetic() || ch == '_' {
             let st = i;
             while i < c.len() && (c[i].is_alphanumeric() || c[i] == '_') {
@@ -155,7 +153,7 @@ struct Parser<'a> {
 /// `((((…` or `----…` must refuse, not overflow the stack.
 const DEPTH_LIMIT: u32 = 64;
 
-impl<'a> Parser<'a> {
+impl Parser<'_> {
     fn take(&mut self) -> Result<Tok, DxfError> {
         let t = self.toks.get(self.at).cloned().ok_or_else(|| fail("ends too soon"))?;
         self.at += 1;
@@ -372,17 +370,23 @@ mod tests {
     #[test]
     fn unknown_forms_fail() {
         let v = vars(&[("PID", 18.0)]);
-        assert!(eval("FormatNumber($PID)", &v).is_err());
-        assert!(eval("Round($PID, 0)", &v).is_err());
-        assert!(eval("$WTh + ", &v).is_err());
-        assert!(eval("FormatNumber($PID,0) 1", &v).is_err());
-        assert!(eval("\"open", &v).is_err());
+        eval("FormatNumber($PID)", &v).unwrap_err();
+        eval("Round($PID, 0)", &v).unwrap_err();
+        eval("$WTh + ", &v).unwrap_err();
+        eval("FormatNumber($PID,0) 1", &v).unwrap_err();
+        eval("\"open", &v).unwrap_err();
         // nesting beyond the depth limit refuses instead of overflowing
-        assert!(eval(&format!("{}1{}", "(".repeat(65), ")".repeat(65)), &v).is_err());
-        assert!(eval(&("-".repeat(65) + "1"), &v).is_err());
+        eval(&format!("{}1{}", "(".repeat(65), ")".repeat(65)), &v).unwrap_err();
+        eval(&format!("{}1", "-".repeat(65)), &v).unwrap_err();
         // a depth the limit allows still evaluates (N parens nest the
         // innermost expression at level N + 1)
-        assert_eq!(eval(&format!("{}1{}", "(".repeat(31), ")".repeat(31)), &v).unwrap(), Value::Number(1.0));
-        assert_eq!(eval(&("-".repeat(61) + "1"), &v).unwrap(), Value::Number(-1.0));
+        assert_eq!(
+            eval(&format!("{}1{}", "(".repeat(31), ")".repeat(31)), &v).unwrap(),
+            Value::Number(1.0)
+        );
+        assert_eq!(
+            eval(&format!("{}1", "-".repeat(61)), &v).unwrap(),
+            Value::Number(-1.0)
+        );
     }
 }

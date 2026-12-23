@@ -1,6 +1,4 @@
-#![allow(clippy::field_reassign_with_default)] // Mutation is the behavior under test.
 use super::*;
-use crate::types::Handle;
 const HIGH: u64 = (1u64 << 53) + 17;
 
 #[test]
@@ -58,6 +56,14 @@ fn header_reference_slots_protect_dangling_values() {
         assert!(
             census(&d).unwrap() >= HIGH,
             "header.current_material_handle"
+        );
+    }
+    {
+        let mut d = CadDocument::new();
+        d.header.current_plotstyle_handle = Handle::new(HIGH);
+        assert!(
+            census(&d).unwrap() >= HIGH,
+            "header.current_plotstyle_handle"
         );
     }
     {
@@ -405,12 +411,12 @@ fn failure_and_success_preserve_private_raw_nan_and_history_state() {
         let before = format!("{:?}", d);
         let next = d.next_handle;
         let seed = d.header.handle_seed;
-        let image = d
-            .entities
-            .iter()
-            .find(|e| e.common().handle == h)
-            .unwrap()
-            .clone();
+        let image = std::sync::Arc::clone(
+            d.entities
+                .iter()
+                .find(|e| e.common().handle == h)
+                .unwrap(),
+        );
         let raw = d.raw_acds_data.clone();
         let order = rec.inner.lock().unwrap().order.clone();
         let before_count = rec.inner.lock().unwrap().before.len();
@@ -432,7 +438,7 @@ fn failure_and_success_preserve_private_raw_nan_and_history_state() {
             d.entities.iter().find(|e| e.common().handle == h).unwrap()
         ));
         let EntityType::Line(l) = d.get_entity(h).unwrap() else {
-            unreachable!()
+            panic!("expected EntityType::Line")
         };
         assert_eq!(l.start.x.to_bits(), 0x7ff8000000000042);
         if let Some(raw) = raw {
@@ -513,7 +519,7 @@ fn private_raw_stores_are_all_refused_without_discard() {
                     crate::objects::BlockVisibilityParameter::default(),
                 );
             }
-            _ => unreachable!(),
+            _ => panic!("no case {case}"),
         }
         let before = format!("{:?}", d);
         assert!(matches!(
@@ -530,7 +536,7 @@ fn missing_index_and_cross_domain_duplicate_are_errors() {
     let h = d.add_entity(EntityType::Line(Line::new())).unwrap();
     let slot = d.entity_index.remove(&h).unwrap();
     d.entity_index.insert(Handle::new(HIGH), slot);
-    assert!(census(&d).is_err());
+    census(&d).unwrap_err();
     let mut d = CadDocument::new();
     let mut x = crate::objects::XRecord::new();
     x.handle = d.layers.get("0").unwrap().handle;
@@ -655,7 +661,7 @@ fn remaining_side_stores_are_explicit_coverage_refusals() {
                     arrow_is_default: true,
                 });
             }
-            _ => unreachable!(),
+            _ => panic!("no case {case}"),
         }
         let before = format!("{:?}", d);
         assert!(matches!(

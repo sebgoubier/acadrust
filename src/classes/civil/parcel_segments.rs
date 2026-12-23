@@ -65,6 +65,16 @@ pub struct ParcelSegmentGeometry {
     pub corners: [Vector2; 4],
 }
 
+/// One part of a parcel (see [`super::ArchEntityData::parcel_entries`]):
+/// the label location it keeps and the faces of its site's topology it
+/// covers.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ParcelEntry {
+    pub label: Vector2,
+    pub faces: Vec<i32>,
+}
+
 /// The geometry of a parcel segment record: `graphic` is its
 /// graphic-image section, `data`/`start`/`end` its class stream.
 pub(super) fn geometry(data: &[u8], start: usize, end: usize, graphic: &[u8]) -> Option<ParcelSegmentGeometry> {
@@ -114,6 +124,7 @@ fn section(g: &[u8]) -> Option<ParcelSegmentGeometry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fmt::Write as _;
 
     /// A class stream opening (head and schema word) as bytes, MSB first.
     fn class_stream() -> Vec<u8> {
@@ -122,11 +133,11 @@ mod tests {
         // (little-endian for the 32-bit form).
         let bl = |v: u32, bits: &mut String| match v {
             0 => bits.push_str("10"),
-            v if v < 256 => bits.push_str(&format!("01{v:08b}")),
-            v => {
+            _ if v < 256 => write!(bits, "01{v:08b}").unwrap(),
+            _ => {
                 bits.push_str("00");
                 for b in v.to_le_bytes() {
-                    bits.push_str(&format!("{b:08b}"));
+                    write!(bits, "{b:08b}").unwrap();
                 }
             }
         };
@@ -203,7 +214,7 @@ mod tests {
         for v in [80u32, 0, 80, 80, 0, 0x1002_0004] {
             bits.push_str("00");
             for b in v.to_le_bytes() {
-                bits.push_str(&format!("{b:08b}"));
+                write!(bits, "{b:08b}").unwrap();
             }
         }
         while bits.len() % 8 != 0 {

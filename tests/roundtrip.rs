@@ -9,17 +9,10 @@
 //!   2. Write → Read → compare (single roundtrip)
 //!   3. Write → Read → Write → Read → compare (double roundtrip for stability)
 
+#![expect(clippy::string_slice, reason = "a test that cuts a character fails, as an index or an unwrap does")]
+
 use std::io::Cursor;
 
-use acadrust::entities::dimension::DimensionLinear;
-use acadrust::entities::hatch::{
-    BoundaryEdge, BoundaryPath, BoundaryPathFlags, CircularArcEdge, EllipticArcEdge, LineEdge,
-    PolylineEdge, SplineEdge,
-};
-use acadrust::entities::mesh::Mesh;
-use acadrust::entities::mline::{MLine, MLineFlags};
-use acadrust::entities::multileader::MultiLeader;
-use acadrust::entities::polyface_mesh::PolyfaceMesh;
 use acadrust::entities::*;
 use acadrust::tables::{LineType, LineTypeComplexContent, LineTypeElement};
 use acadrust::types::{Color, DxfVersion, Handle, Vector2, Vector3};
@@ -614,7 +607,7 @@ fn compare_single_entity(
 }
 
 /// Normalize an EntityCommon struct by zeroing out handle-related fields.
-fn normalize_entity_common(common: &mut acadrust::entities::EntityCommon) {
+fn normalize_entity_common(common: &mut EntityCommon) {
     common.handle = Handle::NULL;
     common.owner_handle = Handle::NULL;
     common.reactors.clear();
@@ -650,6 +643,13 @@ fn normalize_entity_for_comparison(entity: &mut EntityType) {
                 v.handle = Handle::NULL;
                 // Layer may be inherited from the polyline after write/read
                 v.layer = String::new();
+            }
+        }
+        // Polyline2D: vertex and seqend handles
+        EntityType::Polyline2D(p) => {
+            p.seqend_handle = None;
+            for v in &mut p.vertices {
+                v.handle = Handle::NULL;
             }
         }
         // PolyfaceMesh: seqend handle + nested vertex/face EntityCommon
@@ -935,6 +935,48 @@ fn dwg_roundtrip(doc: &CadDocument) -> CadDocument {
     reader.read().expect("DWG read failed")
 }
 
+/// A heavy 2D polyline keeps its VERTEX and SEQEND handles through a DWG
+/// round trip; a copy still naming its source's records gets fresh ones.
+#[test]
+fn dwg_roundtrip_keeps_polyline2d_child_handles() {
+    fn child_handles(doc: &CadDocument) -> Vec<Vec<Handle>> {
+        doc.entities()
+            .filter_map(|e| match e {
+                EntityType::Polyline2D(p) => Some(
+                    p.vertices.iter().map(|v| v.handle).chain(p.seqend_handle).collect(),
+                ),
+                _ => None,
+            })
+            .collect()
+    }
+    let mut doc = CadDocument::new();
+    let mut pl = Polyline2D::new();
+    pl.add_vertex(Vertex2D::new(Vector3::new(0.0, 0.0, 0.0)));
+    pl.add_vertex(Vertex2D::new(Vector3::new(5.0, 0.0, 0.0)).with_bulge(0.5));
+    doc.add_entity(EntityType::Polyline2D(pl)).unwrap();
+
+    let first = dwg_roundtrip(&doc);
+    let kept = child_handles(&first);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].len(), 3);
+    assert!(kept[0].iter().all(|h| !h.is_null()));
+    assert_eq!(child_handles(&dwg_roundtrip(&first)), kept);
+
+    let mut copied = first.clone();
+    let mut copy = copied
+        .entities()
+        .find(|e| matches!(e, EntityType::Polyline2D(_)))
+        .unwrap()
+        .clone();
+    copy.common_mut().handle = Handle::NULL;
+    copied.add_entity(copy).unwrap();
+    let both = child_handles(&dwg_roundtrip(&copied));
+    assert_eq!(both.len(), 2);
+    let all: std::collections::HashSet<_> = both.iter().flatten().collect();
+    assert_eq!(all.len(), 6, "{both:?}");
+    assert!(both.contains(&kept[0]));
+}
+
 // ── AcDs SAB round-trip (issue 225) ───────────────────────────────────────
 //
 // On R2013+ a 3DSOLID/REGION/BODY's geometry is not inline — it lives as a SAB
@@ -955,10 +997,10 @@ fn fake_sab_blob(tag: u8, body_len: usize) -> Vec<u8> {
 }
 
 fn solid_with_sab(sab: Vec<u8>) -> EntityType {
-    let mut s = acadrust::entities::solid3d::Solid3D::new();
+    let mut s = Solid3D::new();
     s.acis_data.sab_data = sab;
     s.acis_data.is_binary = true;
-    s.acis_data.version = acadrust::entities::solid3d::AcisVersion::Version2;
+    s.acis_data.version = AcisVersion::Version2;
     EntityType::Solid3D(s)
 }
 
@@ -1372,6 +1414,7 @@ fn dwg_overall_viewport_is_not_the_last_active_one() {
     let model = doc
         .add_entity_to_layout(EntityType::Viewport(Box::new(Viewport::new())), "Layout1")
         .unwrap();
+    #[expect(clippy::iter_over_hash_type, reason = "each value is changed on its own")]
     for object in doc.objects.values_mut() {
         if let acadrust::objects::ObjectType::Layout(layout) = object {
             if layout.name == "Layout1" {
@@ -1901,7 +1944,7 @@ fn dxf_roundtrip_header_variables() {
     let mut doc = CadDocument::with_version(DxfVersion::AC1032);
     doc.header.fill_mode = false;
     doc.header.ortho_mode = true;
-    doc.header.linetype_scale = 3.14;
+    doc.header.linetype_scale = 1.23;
     doc.header.text_height = 5.0;
     doc.header.linear_unit_format = 2;
     doc.header.insertion_units = 4;
@@ -1913,7 +1956,7 @@ fn dxf_roundtrip_header_variables() {
     assert_eq!(rt.header.fill_mode, false, "fill_mode not preserved");
     assert_eq!(rt.header.ortho_mode, true, "ortho_mode not preserved");
     assert!(
-        (rt.header.linetype_scale - 3.14).abs() < 1e-10,
+        (rt.header.linetype_scale - 1.23).abs() < 1e-10,
         "linetype_scale not preserved"
     );
     assert!(
@@ -1943,7 +1986,7 @@ fn dwg_roundtrip_header_variables() {
     let mut doc = CadDocument::with_version(DxfVersion::AC1032);
     doc.header.fill_mode = false;
     doc.header.ortho_mode = true;
-    doc.header.linetype_scale = 3.14;
+    doc.header.linetype_scale = 1.23;
     doc.header.text_height = 5.0;
     doc.header.linear_unit_format = 2;
     doc.header.insertion_units = 4;
@@ -1955,7 +1998,7 @@ fn dwg_roundtrip_header_variables() {
     assert_eq!(rt.header.fill_mode, false, "fill_mode not preserved");
     assert_eq!(rt.header.ortho_mode, true, "ortho_mode not preserved");
     assert!(
-        (rt.header.linetype_scale - 3.14).abs() < 1e-10,
+        (rt.header.linetype_scale - 1.23).abs() < 1e-10,
         "linetype_scale not preserved"
     );
     assert!(
@@ -2813,12 +2856,12 @@ fn build_annotative_document() -> CadDocument {
     mls.handle = doc.allocate_handle();
     mls.is_annotative = true;
     doc.objects
-        .insert(mls.handle, ObjectType::MultiLeaderStyle(mls));
+        .insert(mls.handle, ObjectType::MultiLeaderStyle(Box::new(mls)));
 
     let mut tbs = TableStyle::new("AnnoTS");
     tbs.handle = doc.allocate_handle();
     tbs.annotative = true;
-    doc.objects.insert(tbs.handle, ObjectType::TableStyle(tbs));
+    doc.objects.insert(tbs.handle, ObjectType::TableStyle(Box::new(tbs)));
 
     doc
 }
@@ -2912,7 +2955,7 @@ fn dxf_roundtrip_complex_linetype_shape() {
     lt.elements.push(space);
     lt.pattern_length = 7.0;
 
-    doc.line_types.add(lt).ok();
+    _ = doc.line_types.add(lt);
 
     let rt = dxf_roundtrip(doc);
     let rt_lt = rt.line_types.get("SHAPELT").expect("linetype lost");
@@ -2950,7 +2993,7 @@ fn complex_linetype_upright_rotation_roundtrip() {
         lt.elements.push(LineTypeElement::dash(0.5));
         lt.elements.push(text);
         lt.pattern_length = 0.7;
-        doc.line_types.add(lt).ok();
+        _ = doc.line_types.add(lt);
         doc
     };
     let upright = |doc: &CadDocument| {
@@ -2994,7 +3037,7 @@ fn dxf_roundtrip_complex_linetype_text() {
     lt.elements.push(dash);
     lt.pattern_length = 3.0;
 
-    doc.line_types.add(lt).ok();
+    _ = doc.line_types.add(lt);
 
     let rt = dxf_roundtrip(doc);
     let rt_lt = rt.line_types.get("TEXTLT").expect("linetype lost");
@@ -3029,7 +3072,7 @@ fn dwg_roundtrip_complex_linetype_shape() {
     lt.elements.push(dash);
     lt.pattern_length = 4.0;
 
-    doc.line_types.add(lt).ok();
+    _ = doc.line_types.add(lt);
 
     let rt = dwg_roundtrip(&doc);
     let rt_lt = rt.line_types.get("SHAPELT").expect("linetype lost");
@@ -3052,7 +3095,7 @@ fn xdata_record_survives_dwg_roundtrip(version: DxfVersion) {
     let mut doc = CadDocument::with_version(version);
     let mut app = AppId::new("DEMO_SURVEY");
     app.handle = doc.allocate_handle();
-    let _ = doc.app_ids.add(app);
+    doc.app_ids.add(app).unwrap();
     let h = doc
         .add_entity(EntityType::Point(Point::from_coords(5.0, 6.0, 0.0)))
         .expect("add point");
@@ -3254,7 +3297,7 @@ fn scale_action_survives_dwg_and_dxf_roundtrips() {
         DynamicBlockObject, ObjectType,
     };
 
-    let data = DynamicBlockData::ScaleAction(BlockBasePointAction {
+    let data = DynamicBlockData::ScaleAction(Box::new(BlockBasePointAction {
         action: BlockActionWithBasePoint {
             offset: Vector3::new(1.5, -2.5, 0.0),
             connections: vec![
@@ -3286,7 +3329,7 @@ fn scale_action_survives_dwg_and_dxf_roundtrips() {
             },
         ],
         dwg_tail_byte: 0,
-    });
+    }));
 
     let mut doc = CadDocument::new();
     let handle = doc.allocate_handle();
@@ -3327,7 +3370,7 @@ fn user_parameter_survives_dwg_and_dxf_roundtrips() {
         DynamicBlockObject, ObjectType,
     };
 
-    let data = DynamicBlockData::UserParameter(BlockUserParameter {
+    let data = DynamicBlockData::UserParameter(Box::new(BlockUserParameter {
         parameter: BlockOnePointParameter {
             definition_point: Vector3::new(4.0, 5.0, 0.0),
             ..Default::default()
@@ -3338,7 +3381,7 @@ fn user_parameter_survives_dwg_and_dxf_roundtrips() {
         value_code: 40,
         value: BlockEvalValue::Real(7.5),
         value_type: 1,
-    });
+    }));
 
     let mut doc = CadDocument::new();
     let handle = doc.allocate_handle();
@@ -3387,7 +3430,7 @@ fn horizontal_constraint_parameter_survives_dwg_and_dxf_roundtrips() {
         increment: 5.0,
         values: vec![0.0, 5.0, 10.0],
     };
-    let data = DynamicBlockData::HorizontalConstraintParameter(BlockLinearConstraintParameter {
+    let data = DynamicBlockData::HorizontalConstraintParameter(Box::new(BlockLinearConstraintParameter {
         constraint: BlockConstraintParameter {
             dependency: Handle::new(0x55),
             ..Default::default()
@@ -3396,7 +3439,7 @@ fn horizontal_constraint_parameter_survives_dwg_and_dxf_roundtrips() {
         expression_description: "horizontal spacing".into(),
         value: 42.5,
         value_set: value_set.clone(),
-    });
+    }));
 
     let build = || {
         let mut doc = CadDocument::new();

@@ -9,11 +9,13 @@ use super::super::corridor::{
 };
 use super::profile::new_identifier;
 use super::site::default_style_of;
+use super::label_group_edit::same_record_bits;
 use super::support::*;
 use crate::classes::arch::ArchEntityData;
 use crate::entities::{EntityCommon, EntityType, ExtendedEntityData};
 use crate::error::DxfError;
 use crate::io::dwg::dwg_stream_writers::DwgMergedWriter;
+use crate::io::dwg::dwg_stream_writers::object_writer::DwgObjectWriter;
 use crate::types::Handle;
 use crate::CadDocument;
 
@@ -355,9 +357,10 @@ fn boundary_lists(def: &CorridorDefinition) -> Vec<Vec<&CorridorBoundary>> {
 /// assembly's. Written with the samples' identifiers, stations,
 /// frequencies and assemblies, the record equals theirs bit for bit (WC13,
 /// WC24 to WC27 with a region flag word of 0, the form of a corridor never
-/// saved after an edit).
-fn write_corridor(doc: &mut CadDocument, common: EntityCommon, def: &CorridorDefinition, styles: Styles, asms: &[Vec<Assembly>], locks: &[[[u8; 16]; 2]]) -> Result<Handle, DxfError> {
-    let seed = common.handle.value();
+/// saved after an edit). `ident` gives the identifier of each salt (a
+/// surface 0x200 + i, a region 0x100 + its index across the baselines, a
+/// baseline 0x1_0000 + b).
+fn write_corridor(doc: &mut CadDocument, common: EntityCommon, def: &CorridorDefinition, styles: Styles, asms: &[Vec<Assembly>], locks: &[[[u8; 16]; 2]], ident: &dyn Fn(u64) -> [u8; 16]) -> Result<Handle, DxfError> {
     let regions: Vec<&CorridorRegion> = def.baselines.iter().flat_map(|b| &b.regions).collect();
     let mut entries = Vec::new();
     for (b, line) in def.baselines.iter().enumerate() {
@@ -431,7 +434,7 @@ fn write_corridor(doc: &mut CadDocument, common: EntityCommon, def: &CorridorDef
             w.write_bit_long(0);
             w.write_bit_long(def.surfaces.len() as i32);
             for (i, surface) in def.surfaces.iter().enumerate() {
-                w.write_bytes(&new_identifier(seed ^ (0x200 + i as u64)));
+                w.write_bytes(&ident(0x200 + i as u64));
                 w.write_bit(false);
                 w.write_bit(surface.build);
                 w.write_bit(true);
@@ -477,13 +480,13 @@ fn write_corridor(doc: &mut CadDocument, common: EntityCommon, def: &CorridorDef
                     w.write_bit_long(0);
                 }
                 for (r, region) in line.regions.iter().enumerate() {
-                    let id = new_identifier(seed ^ (0x100 + index as u64));
+                    let id = ident(0x100 + index as u64);
                     write_region(w, region, &asms[b][r], &entries[index], &id, locks.get(index));
                     index += 1;
                 }
                 w.write_bit_long(0);
                 bits(w, "1000000101");
-                w.write_bytes(&new_identifier(seed ^ (0x1_0000 + b as u64)));
+                w.write_bytes(&ident(0x1_0000 + b as u64));
                 w.write_bit_long(line.stations.len() as i32);
                 for s in &line.stations {
                     w.write_bit_double(s.0);
@@ -526,6 +529,19 @@ pub(super) fn alignment_length(al: &ArchEntityData) -> f64 {
 /// application's own makes them hidden); the rebuild follows the alignment
 /// and profile.
 pub fn add_corridor_with(doc: &mut CadDocument, def: &CorridorDefinition, layer: Option<&str>) -> Result<Handle, DxfError> {
+    corridor_with(doc, def, None, layer)
+}
+
+/// [`add_corridor_with`] in the corridor style `style`, one of the
+/// drawing's corridor styles (see [`civil_style_named`]).
+///
+/// [`civil_style_named`]: super::civil_style_named
+pub fn add_corridor_with_style(doc: &mut CadDocument, def: &CorridorDefinition, style: Handle, layer: Option<&str>) -> Result<Handle, DxfError> {
+    let style = super::style_choice::chosen(doc, super::CivilStyleKind::Corridor, style)?;
+    corridor_with(doc, def, Some(style), layer)
+}
+
+fn corridor_with(doc: &mut CadDocument, def: &CorridorDefinition, style: Option<u64>, layer: Option<&str>) -> Result<Handle, DxfError> {
     if def.name.is_empty() || def.baselines.len() > 31 || (def.baselines.is_empty() && (!def.surfaces.is_empty() || !def.boundaries.is_empty() || def.geometry_lock)) {
         return Err(invalid("a corridor needs a name and up to 31 baselines (surfaces and a geometry lock only with baselines)"));
     }
@@ -565,7 +581,7 @@ pub fn add_corridor_with(doc: &mut CadDocument, def: &CorridorDefinition, layer:
         asms.push(list);
     }
     ensure_corridor_styles(doc)?;
-    let corridor = default_style_of(doc, KEY_CORRIDOR_STYLES).ok_or_else(|| invalid("drawing has no corridor styles"))?;
+    let corridor = match style { Some(s) => s, None => default_style_of(doc, KEY_CORRIDOR_STYLES).ok_or_else(|| invalid("drawing has no corridor styles"))? };
     let mut surface = 0;
     if !def.surfaces.is_empty() {
         if super::tin::default_style(doc).is_none() {
@@ -611,14 +627,15 @@ pub fn add_corridor_with(doc: &mut CadDocument, def: &CorridorDefinition, layer:
         super::default_styles::ensure_assembly_styles(doc)?;
         code_set = default_style_of(doc, super::default_styles::KEY_CODE_SET_STYLES).ok_or_else(|| invalid("drawing has no code set styles"))?;
     }
-    write_corridor(doc, common, &def, Styles { corridor, surface, material, code_set }, &asms, &locks)
+    let seed = handle.value();
+    write_corridor(doc, common, &def, Styles { corridor, surface, material, code_set }, &asms, &locks, &|salt| new_identifier(seed ^ salt))
 }
 
 /// Adds a corridor `name` along `alignment` and its `profile` with one
 /// baseline (`baseline`) and one region (`region`) over the alignment's
 /// stations that applies `assembly` every 25 units (see
 /// [`add_corridor_with`]).
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "public API: grouping the arguments into a struct would break callers")]
 pub fn add_corridor(doc: &mut CadDocument, name: &str, baseline: &str, region: &str, alignment: Handle, profile: Handle, assembly: Handle, layer: Option<&str>) -> Result<Handle, DxfError> {
     let al = arch(doc, alignment).filter(|a| a.dxf_name == "AECC_ALIGNMENT").ok_or_else(|| invalid("alignment not found"))?;
     let start = al.alignment_start_station().ok_or_else(|| invalid("the alignment has no start station"))?;
@@ -628,12 +645,328 @@ pub fn add_corridor(doc: &mut CadDocument, name: &str, baseline: &str, region: &
     add_corridor_with(doc, &CorridorDefinition { name: name.into(), baselines: vec![line], ..CorridorDefinition::default() }, layer)
 }
 
+/// Writes `value`'s station word at the bit position `at` of the record:
+/// the two selector bits of a raw double followed by its 64 bits.
+fn write_station(data: &mut [u8], at: usize, value: f64) {
+    let bytes = value.to_le_bytes();
+    for i in 0..66 {
+        let bit = if i < 2 { 0 } else { (bytes[(i - 2) / 8] >> (7 - (i - 2) % 8)) & 1 };
+        let p = at + i;
+        let mask = 1 << (7 - p % 8);
+        if bit == 1 {
+            data[p / 8] |= mask;
+        } else {
+            data[p / 8] &= !mask;
+        }
+    }
+}
+
+/// Changes the stations of region `region` (0-based, in corridor order
+/// across the baselines) of `corridor` to `start` .. `end`. Written into
+/// the record's own station words: the application's edited form of such
+/// a record is this record with the new station words (its regions keep
+/// their identifiers), so the corridor is read first and only the
+/// stations are written. A region edit keeps the regions contiguous as
+/// the application's does: a region before that ended at the old start
+/// ends at the new one, and a region after that started at the old end
+/// starts at the new one. Refused, by name: a corridor whose record is
+/// not one this crate reads or that holds no regions; a region index past
+/// the corridor's regions; a corridor that holds built stations (their
+/// record is not written again here); regions locked to their alignments'
+/// geometry (their stations follow the alignments' anchors); a start at or
+/// after its end; moving the first region's start (the baseline's start)
+/// or the last region's end (the baseline's end); a boundary that would
+/// overtake the region before it or the region after it; and a station at
+/// 0 or 1, which the record writes in its two-bit form (a boundary at the
+/// baseline's start).
+pub fn set_corridor_region_stations(doc: &mut CadDocument, corridor: Handle, region: usize, start: f64, end: f64) -> Result<(), DxfError> {
+    let (data, map, regions) = {
+        let Some(EntityType::Extended(x)) = doc.get_entity(corridor) else { return Err(invalid("corridor not found")) };
+        let ExtendedEntityData::Arch(a) = &x.data else { return Err(invalid("the record is not a corridor")) };
+        if a.dxf_name != "AECC_CORRIDOR" {
+            return Err(invalid("the record is not a corridor"));
+        }
+        let strings = a.decode().strings;
+        let refs: Vec<u64> = a.typed_handles().iter().map(|r| r.0).collect();
+        let (data, start, end) = a.main_stream().ok_or_else(|| invalid("the corridor record is not one this crate reads"))?;
+        let map = super::super::corridor::region_stations(data, start, end).ok_or_else(|| invalid("the corridor record is not one this crate reads"))?;
+        let def = super::super::corridor::definition(data, start, end, &strings, &refs).ok_or_else(|| invalid("the corridor record is not one this crate reads"))?;
+        (a.raw_dwg_data.clone(), map, def.baselines.iter().flat_map(|b| &b.regions).cloned().collect::<Vec<_>>())
+    };
+    if regions.is_empty() {
+        return Err(invalid("the corridor holds no regions"));
+    }
+    if region >= regions.len() {
+        return Err(invalid("a region index past the corridor's regions"));
+    }
+    if !map.unbuilt {
+        return Err(invalid("the corridor holds built stations (a region's stations are set before it is rebuilt)"));
+    }
+    if map.geometry_lock {
+        return Err(invalid("the corridor's regions are locked to their alignments' geometry (their stations follow the alignments' anchors)"));
+    }
+    if !start.is_finite() || !end.is_finite() || start >= end {
+        return Err(invalid("a region needs a start station before its end"));
+    }
+    let cur = regions[region].clone();
+    if region == 0 && start != cur.start {
+        return Err(invalid("the first region starts at its baseline's start"));
+    }
+    if region + 1 == regions.len() && end != cur.end {
+        return Err(invalid("the last region ends at its baseline's end"));
+    }
+    if region > 0 && start <= regions[region - 1].start {
+        return Err(invalid("the region's start would not follow the region before it"));
+    }
+    if region + 1 < regions.len() && end >= regions[region + 1].end {
+        return Err(invalid("the region's end would not precede the region after it"));
+    }
+    let mut plan: Vec<((usize, u8), f64)> = Vec::new();
+    if start != cur.start {
+        plan.push((map.stations[region][0], start));
+    }
+    if end != cur.end {
+        plan.push((map.stations[region][1], end));
+    }
+    if region > 0 && regions[region - 1].end == cur.start && start != regions[region - 1].end {
+        plan.push((map.stations[region - 1][1], start));
+    }
+    if region + 1 < regions.len() && regions[region + 1].start == cur.end && end != regions[region + 1].start {
+        plan.push((map.stations[region + 1][0], end));
+    }
+    let mut raw = data.ok_or_else(|| invalid("the corridor record is not one this crate reads"))?;
+    for ((at, form), value) in plan {
+        if value == 0.0 || value == 1.0 {
+            return Err(invalid("a station at 0 or 1 is written in its two-bit form (move the boundary off 0 and 1)"));
+        }
+        if form != 0 {
+            return Err(invalid("the recorded station takes its two-bit form (move the boundary off 0 and 1)"));
+        }
+        write_station(&mut raw, at, value);
+    }
+    let Some(EntityType::Extended(x)) = doc.get_entity_mut(corridor) else { return Err(invalid("corridor not found")) };
+    let ExtendedEntityData::Arch(a) = &mut x.data else { return Err(invalid("the record is not a corridor")) };
+    a.raw_dwg_data = Some(raw);
+    Ok(())
+}
+
+/// Replaces the targets of region `region` (0-based, in corridor order
+/// across the baselines) of `corridor` with `targets`: each names a
+/// subassembly of the region's assembly, the parameter it sets (its
+/// logical name), its kind and its objects, as [`add_corridor_with`]
+/// takes them. The corridor is read and written again from its definition
+/// under its own handle, so its identifiers, regions, frequencies, added
+/// stations and surfaces stand; it is left out of date (the application
+/// rebuilds it with the new targets), as the application leaves a
+/// corridor whose targets are edited.
+///
+/// Refused, by name: a corridor whose record is not one this crate reads
+/// or whose definition written again does not give its record back bit
+/// for bit (nothing this crate does not write is lost); a corridor that
+/// holds built stations or regions locked to their alignments' geometry
+/// (their records are not written again here); a region index past the
+/// corridor's regions; and a target whose subassembly is not one of the
+/// region's assembly or that has no objects (a surface target one
+/// surface). A refused or failed rewrite leaves the record as it was.
+pub fn set_corridor_region_targets(doc: &mut CadDocument, corridor: Handle, region: usize, targets: &[super::super::corridor::RegionTarget]) -> Result<(), DxfError> {
+    let (common, def, map, refs) = {
+        let Some(EntityType::Extended(x)) = doc.get_entity(corridor) else { return Err(invalid("corridor not found")) };
+        let ExtendedEntityData::Arch(a) = &x.data else { return Err(invalid("the record is not a corridor")) };
+        if a.dxf_name != "AECC_CORRIDOR" {
+            return Err(invalid("the record is not a corridor"));
+        }
+        let refs: Vec<u64> = a.typed_handles().iter().map(|r| r.0).collect();
+        let (data, start, end) = a.main_stream().ok_or_else(|| invalid("the corridor record is not one this crate reads"))?;
+        let map = super::super::corridor::region_stations(data, start, end).ok_or_else(|| invalid("the corridor record is not one this crate reads"))?;
+        let def = a.corridor_definition().ok_or_else(|| invalid("the corridor record is not one this crate reads"))?;
+        (x.common.clone(), def, map, refs)
+    };
+    if !map.unbuilt || def.baselines.iter().any(|b| b.built) {
+        return Err(invalid("the corridor holds built stations (its targets are set before it is rebuilt)"));
+    }
+    if map.geometry_lock || def.geometry_lock {
+        return Err(invalid("the corridor's regions are locked to their alignments' geometry"));
+    }
+    let count: usize = def.baselines.iter().map(|b| b.regions.len()).sum();
+    if region >= count {
+        return Err(invalid("a region index past the corridor's regions"));
+    }
+    let mut asms = Vec::new();
+    for line in &def.baselines {
+        let mut list = Vec::new();
+        for r in &line.regions {
+            list.push(arch(doc, Handle::new(r.assembly)).and_then(read_assembly).ok_or_else(|| invalid("a region's assembly is not one this crate reads"))?);
+        }
+        asms.push(list);
+    }
+    let mut surface = 0;
+    if !def.surfaces.is_empty() {
+        surface = super::tin::default_style(doc).ok_or_else(|| invalid("the corridor record is not one this crate reads"))?;
+    }
+    let material = match doc.objects.get(&doc.header.acad_material_dict_handle) {
+        Some(crate::objects::ObjectType::Dictionary(d)) => d.entries.iter().find(|e| e.0.eq_ignore_ascii_case("ByLayer")).map_or(0, |e| e.1.value()),
+        _ => 0,
+    };
+    let styles = || Styles { corridor: refs.get(1).copied().unwrap_or(0), surface, material, code_set: 0 };
+    // A record as its bits, references and texts.
+    type Record = (Vec<u8>, Vec<(u64, u8)>, Vec<String>);
+    let bits_of = |doc: &CadDocument| -> Option<Record> {
+        let a = arch(doc, corridor)?;
+        let (data, start, end) = a.main_stream()?;
+        Some(((start..end).map(|i| data[i / 8] >> (7 - i % 8) & 1).collect(), a.typed_handles(), a.decode().strings))
+    };
+    let original = doc.get_entity(corridor).cloned().ok_or_else(|| invalid("corridor not found"))?;
+    let old = bits_of(doc);
+    let restore = |doc: &mut CadDocument| {
+        if let Some(slot) = doc.get_entity_mut(corridor) {
+            *slot = original.clone();
+        }
+    };
+    // The record's own identifiers: write it with markers in their place,
+    // and read the record's bits where the markers land.
+    let marker = |salt: u64| {
+        let mut m = [0u8; 16];
+        m[..8].copy_from_slice(b"acadrust");
+        m[8..].copy_from_slice(&salt.to_le_bytes());
+        m
+    };
+    let unreadable = || invalid("the corridor holds data this crate does not write");
+    let Some(old) = old else {
+        restore(doc);
+        return Err(unreadable());
+    };
+    let marked = write_corridor(doc, common.clone(), &def, styles(), &asms, &[], &marker).ok().and_then(|_| bits_of(doc));
+    let regions = def.baselines.iter().map(|b| b.regions.len()).sum::<usize>() as u64;
+    let salts: Vec<u64> = (0..def.surfaces.len() as u64).map(|i| 0x200 + i).chain((0..regions).map(|i| 0x100 + i)).chain((0..def.baselines.len() as u64).map(|b| 0x1_0000 + b)).collect();
+    let mut ids: std::collections::BTreeMap<u64, [u8; 16]> = std::collections::BTreeMap::new();
+    if let Some(marked) = marked.filter(|m| m.0.len() == old.0.len()) {
+        for salt in &salts {
+            let pattern: Vec<u8> = marker(*salt).iter().flat_map(|byte| (0..8).map(move |i| byte >> (7 - i) & 1)).collect();
+            if let Some(at) = marked.0.windows(128).position(|w| w == pattern.as_slice()) {
+                let mut id = [0u8; 16];
+                for (i, bit) in old.0[at..at + 128].iter().enumerate() {
+                    id[i / 8] |= bit << (7 - i % 8);
+                }
+                ids.insert(*salt, id);
+            }
+        }
+    }
+    let own = |salt: u64| ids.get(&salt).copied().unwrap_or([0; 16]);
+    if ids.len() != salts.len() || write_corridor(doc, common.clone(), &def, styles(), &asms, &[], &own).is_err() || bits_of(doc).as_ref() != Some(&old) {
+        restore(doc);
+        return Err(unreadable());
+    }
+    let mut new = def.clone();
+    let r = new.baselines.iter_mut().flat_map(|b| b.regions.iter_mut()).nth(region).ok_or_else(|| invalid("a region index past the corridor's regions"))?;
+    r.targets = targets.to_vec();
+    if let Err(e) = write_corridor(doc, common, &new, styles(), &asms, &[], &own) {
+        restore(doc);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Qualifies the corridor for the removal: a present arch entity of the
+/// corridor's class whose whole record (references included) re-encodes
+/// bit for bit — the erase writers' all-or-nothing bound ("one this
+/// crate reads" where the class has no typed reader of its own).
+fn qualify_corridor_removal(doc: &CadDocument, handle: Handle) -> Result<(), DxfError> {
+    let Some(EntityType::Extended(x)) = doc.get_entity(handle) else {
+        return Err(invalid("the corridor was not found"));
+    };
+    let ExtendedEntityData::Arch(a) = &x.data else {
+        return Err(invalid("the record is not a corridor"));
+    };
+    if a.dxf_name != "AECC_CORRIDOR" {
+        return Err(invalid("the record is not a corridor"));
+    }
+    let mut writer = DwgObjectWriter::new(doc)?;
+    let (raw0, _) = writer.encode_architecture_entity_with_references(&x.common, a, |_| {})?;
+    if !same_record_bits(&raw0, a.raw_dwg_data.as_deref().unwrap_or(&Vec::new())) {
+        return Err(invalid("the corridor does not re-encode bit for bit"));
+    }
+    Ok(())
+}
+
+/// Removes the corridor `corridor` the way the application's own
+/// deletion does — the entdel capture's d11corridor pair
+/// (`ENTDEL_d11corridor_1.dwg` → `ENTDEL_d11corridor_2.dwg`, the
+/// "Corridor - (1)" at handle `14DB`, its class's only member): the
+/// corridor's record goes and nothing else is removed or repaired on
+/// the entity side (the capture's census: `AeccDbCorridor` 1→0, no
+/// other class moves; the object census moves nothing; no surviving
+/// entity names the corridor back — its baselines and regions are not
+/// separate records, they live inside the corridor's own).
+///
+/// The application's save also carries two differences the writer
+/// cannot derive, each named and pinned in the proof test: the root
+/// settings node `B8` drops the corridor from its object-side
+/// reference stream (9970 → 9948 bytes) — a repair the crate's writer
+/// cannot make yet — and the catalog def node `1138` carries a
+/// same-length save-time stamp zone the application re-stamps on every
+/// save. The rebuilt file carries both as the before-file does.
+///
+/// Refused, by name: a `corridor` that is not a civil record; a record
+/// of another class; a record that does not re-encode bit for bit.
+pub fn remove_corridor(doc: &mut CadDocument, corridor: Handle) -> Result<(), DxfError> {
+    qualify_corridor_removal(doc, corridor)?;
+    if doc.remove_entity(corridor).is_none() {
+        return Err(invalid("the corridor was not found"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::classes::civil::{CorridorBoundary, CorridorSurfaceDefinition, RegionTarget, TargetKind};
+    use crate::classes::civil::{CorridorSurfaceDefinition, RegionTarget};
     use crate::io::dwg::{DwgReader, DwgWriter};
     use crate::types::{DxfVersion, Vector2};
+
+    fn mixed_baseline_code_record(second_code: &str) -> ArchEntityData {
+        let mut doc = CadDocument::new();
+        doc.version = DxfVersion::AC1032;
+        let handle = doc.allocate_handle();
+        let common = EntityCommon { handle, owner_handle: doc.header.model_space_block_handle, layer: "0".into(), layer_handle: doc.layers.get("0").map(|l| l.handle), ..EntityCommon::default() };
+        let bl80 = "01 01010000";
+        let zero = "10";
+        let one = "01 00000001";
+        let guid = "0".repeat(128);
+        let object = format!("{bl80} {bl80} 00 00000000 00000000 10111110 00000100");
+        let assembly = format!("{object} {object} {zero} {zero} {zero} {zero}");
+        let station = format!("{zero} {guid} {zero} {zero} {zero} {zero} {assembly} {zero} 01 00010011");
+        let region = format!(
+            "0 {guid} {zero} {zero} {zero} {zero} {assembly}
+             {zero} 01 00 {zero} {zero} {zero} {zero} {zero} {zero}
+             {guid} {zero} {zero} {zero} {zero} {zero} 000 {one}"
+        );
+        let baseline = format!("{station} {region} 0 {guid} {one} {one} {one} {zero} 01 {zero} 01 0");
+        let main = format!(
+            "{bl80} {zero} {bl80} {bl80} {zero} {zero} {zero} 0000 00000000
+             00 {guid} 00 01010010 01 00000010 00 {zero} 00 {zero} {zero} {zero} {zero} {zero}
+             01 00100000 01001000 00010000 0 000001 {one}
+             {baseline} 1 10 0 {guid} 10 {one} {one} {baseline} 1 10 0 {guid}"
+        );
+        let mut strings = ["AeccImpCorridor", "", "Corridor", "", "Crown", "Edge"].map(String::from).to_vec();
+        for (code, name) in [("Edge", "East"), (second_code, "West")] {
+            strings.extend(std::iter::repeat_n(String::new(), 13));
+            strings.extend([code.to_string(),name.to_string()]);
+        }
+        let encoded: String = main.chars().filter(|bit| matches!(bit, '0' | '1')).collect();
+        put_entity(&mut doc, "AECC_CORRIDOR", common, |w| bits(w, &encoded), Body { strings, refs: vec![] }).unwrap();
+        arch(&doc, handle).unwrap().clone()
+    }
+
+    #[test]
+    fn aligns_a_built_baselines_feature_groups_to_the_corridor_code_catalog() {
+        let record = mixed_baseline_code_record("Crown");
+        assert_eq!(record.corridor_point_codes(), ["Crown", "Edge"]);
+        let groups = record.corridor_baselines();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].iter().map(Vec::len).collect::<Vec<_>>(), [0, 1]);
+        assert_eq!(groups[1].iter().map(Vec::len).collect::<Vec<_>>(), [1, 0]);
+        assert!(mixed_baseline_code_record("Unregistered").corridor_baselines().is_empty());
+    }
 
     /// A stand-in assembly record of the grammar `read_assembly` reads:
     /// one group, one subassembly.
@@ -682,7 +1015,7 @@ mod tests {
         let p = crate::classes::civil::add_profile(&mut doc, al, "P1", &[v(0.0, 10.0), v(100.0, 15.0)], &[], None).unwrap();
         let [sub, code_set] = [(); 2].map(|_| doc.allocate_handle());
         let asm = assembly(&mut doc, sub.value(), code_set.value());
-        assert!(add_corridor(&mut doc, "COR1", "BL1", "RG1", al, al, asm, None).is_err());
+        add_corridor(&mut doc, "COR1", "BL1", "RG1", al, al, asm, None).unwrap_err();
         let c = add_corridor(&mut doc, "COR1", "BL1", "RG1", al, p, asm, None).unwrap();
         // A drawing without corridor styles gets the default one.
         let style = default_style_of(&doc, KEY_CORRIDOR_STYLES).unwrap();
@@ -690,7 +1023,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("civil-corridor-{}.dwg", std::process::id()));
         DwgWriter::write_to_file(&path, &doc).unwrap();
         let back = DwgReader::from_file(&path).unwrap().read().unwrap();
-        let _ = std::fs::remove_file(&path);
+        std::fs::remove_file(&path).unwrap();
         let a = arch(&back, c).unwrap();
         let refs: Vec<u64> = a.typed_handles().iter().map(|r| r.0).collect();
         assert_eq!(refs, vec![0, style, code_set.value(), 0, al.value(), p.value(), asm.value(), sub.value(), 0]);
@@ -707,6 +1040,54 @@ mod tests {
         });
         assert!(found);
     }
+    #[test]
+    fn region_targets_are_rewritten() {
+        let v = Vector2::new;
+        let mut doc = CadDocument::new();
+        doc.version = DxfVersion::AC1032;
+        let al = crate::classes::civil::add_alignment(&mut doc, "AL1", &[v(0.0, 0.0), v(100.0, 0.0)], None).unwrap();
+        let p = crate::classes::civil::add_profile(&mut doc, al, "P1", &[v(0.0, 10.0), v(100.0, 15.0)], &[], None).unwrap();
+        let al2 = crate::classes::civil::add_alignment(&mut doc, "AL2", &[v(0.0, 9.0), v(100.0, 9.0)], None).unwrap();
+        let al3 = crate::classes::civil::add_alignment(&mut doc, "AL3", &[v(0.0, -9.0), v(100.0, -9.0)], None).unwrap();
+        let [sub, code_set] = [(); 2].map(|_| doc.allocate_handle());
+        let asm = assembly(&mut doc, sub.value(), code_set.value());
+        let target = |name: &str, objects: Vec<u64>| RegionTarget { subassembly: sub.value(), name: name.into(), kind: TargetKind::Offset, objects, farthest: false };
+        let r1 = CorridorRegion { name: "RG1".into(), assembly: asm.value(), start: 0.0, end: 40.0, frequency: RegionFrequency::default(), targets: vec![target("TargetHA", vec![al2.value()])] };
+        let r2 = CorridorRegion { name: "RG2".into(), assembly: asm.value(), start: 40.0, end: 100.0, frequency: RegionFrequency::default(), targets: vec![] };
+        let b1 = CorridorBaseline { name: "BL1".into(), feature_line: 0, alignment: al.value(), profile: p.value(), regions: vec![r1, r2], stations: vec![(25.5, "A".into())], built: false };
+        let def = CorridorDefinition { name: "COR1".into(), description: "D".into(), baselines: vec![b1], ..CorridorDefinition::default() };
+        let c = add_corridor_with(&mut doc, &def, None).unwrap();
+        let ids = |doc: &CadDocument| arch(doc, c).unwrap().corridor_definition().unwrap();
+        // The second region gets a target; the first one's moves to AL3.
+        set_corridor_region_targets(&mut doc, c, 1, &[target("TargetHA", vec![al2.value()])]).unwrap();
+        set_corridor_region_targets(&mut doc, c, 0, &[target("TargetHA", vec![al3.value()])]).unwrap();
+        let path = std::env::temp_dir().join(format!("civil-corridor-targets-{}.dwg", std::process::id()));
+        DwgWriter::write_to_file(&path, &doc).unwrap();
+        let back = DwgReader::from_file(&path).unwrap().read().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let mut expected = def.clone();
+        expected.baselines[0].regions[0].targets = vec![target("TargetHA", vec![al3.value()])];
+        expected.baselines[0].regions[1].targets = vec![target("TargetHA", vec![al2.value()])];
+        assert_eq!(ids(&back), expected);
+        // Clearing the targets gives the record of a corridor without them.
+        set_corridor_region_targets(&mut doc, c, 0, &[]).unwrap();
+        set_corridor_region_targets(&mut doc, c, 1, &[]).unwrap();
+        let mut plain = def.clone();
+        plain.baselines[0].regions[0].targets.clear();
+        assert_eq!(ids(&doc), plain);
+        assert!(!arch(&doc, c).unwrap().decode().strings.iter().any(|s| s == "[]"), "a corridor without targets has no targets' text");
+        // Refused: a region past the corridor's, a subassembly of no
+        // region's assembly, a target without objects; the record stands.
+        let before = arch(&doc, c).unwrap().main_stream().map(|(d, s, e)| (d.to_vec(), s, e));
+        assert!(set_corridor_region_targets(&mut doc, c, 2, &[]).is_err());
+        let mut stray = target("TargetHA", vec![al2.value()]);
+        stray.subassembly = al2.value();
+        assert!(set_corridor_region_targets(&mut doc, c, 0, &[stray]).is_err());
+        assert!(set_corridor_region_targets(&mut doc, c, 0, &[target("TargetHA", vec![])]).is_err());
+        assert!(set_corridor_region_targets(&mut doc, al, 0, &[]).is_err(), "not a corridor");
+        assert_eq!(arch(&doc, c).unwrap().main_stream().map(|(d, s, e)| (d.to_vec(), s, e)), before);
+    }
+
     #[test]
     fn corridor_definitions_read_back() {
         let v = Vector2::new;
@@ -731,7 +1112,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("civil-corridor-def-{}.dwg", std::process::id()));
         DwgWriter::write_to_file(&path, &doc).unwrap();
         let back = DwgReader::from_file(&path).unwrap().read().unwrap();
-        let _ = std::fs::remove_file(&path);
+        std::fs::remove_file(&path).unwrap();
         assert_eq!(arch(&back, c).unwrap().corridor_definition(), Some(def));
     }
 
@@ -750,7 +1131,7 @@ mod tests {
         let site = crate::classes::civil::add_site(&mut doc, "S", "").unwrap();
         let line = crate::classes::civil::add_feature_line(&mut doc, site, "FL1", &[crate::types::Vector3::new(0.0, 0.0, 10.0), crate::types::Vector3::new(100.0, 0.0, 15.0)], None).unwrap();
         let mut along = CorridorBaseline { name: "BL1".into(), feature_line: al.value(), alignment: al.value(), profile: p.value(), regions: vec![region], stations: vec![], built: false };
-        assert!(add_corridor_with(&mut doc, &CorridorDefinition { baselines: vec![along.clone()], ..def.clone() }, None).is_err());
+        add_corridor_with(&mut doc, &CorridorDefinition { baselines: vec![along.clone()], ..def.clone() }, None).unwrap_err();
         along.feature_line = line.value();
         def.baselines.push(along);
         let surface = |name: &str, build| CorridorSurfaceDefinition { name: name.into(), build, link_codes: vec![("Top".into(), true), ("Datum".into(), false)], feature_line_codes: vec![], overhang_correction: 1, surface: 0, style: 0, render_material: 0 };
@@ -762,7 +1143,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("civil-corridor-surfaces-{}.dwg", std::process::id()));
         DwgWriter::write_to_file(&path, &doc).unwrap();
         let back = DwgReader::from_file(&path).unwrap().read().unwrap();
-        let _ = std::fs::remove_file(&path);
+        std::fs::remove_file(&path).unwrap();
         // Codes come back in name order, polygons closed.
         def.surfaces.iter_mut().for_each(|s| s.link_codes.reverse());
         def.boundaries[1].corners.push(corner(10.0, 0.0));
@@ -792,7 +1173,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("civil-corridor-lock-{}.dwg", std::process::id()));
         DwgWriter::write_to_file(&path, &doc).unwrap();
         let back = DwgReader::from_file(&path).unwrap().read().unwrap();
-        let _ = std::fs::remove_file(&path);
+        std::fs::remove_file(&path).unwrap();
         assert_eq!(arch(&back, c).unwrap().corridor_definition(), Some(def));
         // The alignment holds an anchor at each region end besides its
         // profile's.
@@ -809,13 +1190,179 @@ mod tests {
         doc.version = DxfVersion::AC1032;
         let def = CorridorDefinition { name: "C1".into(), description: String::new(), rebuild_automatic: false, geometry_lock: false, maximum_triangle_side: 0.0, surfaces: vec![], boundaries: vec![], baselines: vec![] };
         let h = add_corridor_with(&mut doc, &def, None).unwrap();
-        assert!(add_corridor_with(&mut doc, &CorridorDefinition { geometry_lock: true, ..def.clone() }, None).is_err());
+        add_corridor_with(&mut doc, &CorridorDefinition { geometry_lock: true, ..def.clone() }, None).unwrap_err();
         let path = std::env::temp_dir().join(format!("civil-corridor-bare-{}.dwg", std::process::id()));
         DwgWriter::write_to_file(&path, &doc).unwrap();
         let back = DwgReader::from_file(&path).unwrap().read().unwrap();
-        let _ = std::fs::remove_file(&path);
+        std::fs::remove_file(&path).unwrap();
         let read = arch(&back, h).unwrap().corridor_definition().unwrap();
         assert_eq!((read.name.as_str(), read.baselines.len()), ("C1", 0));
         assert_ne!(arch(&back, h).unwrap().typed_handles()[2].0, 0);
+    }
+
+    /// A two-region corridor whose regions sit end to end, the form the
+    /// application keeps.
+    fn two_region_corridor() -> (CadDocument, Handle) {
+        let v = Vector2::new;
+        let mut doc = CadDocument::new();
+        doc.version = DxfVersion::AC1032;
+        let al = crate::classes::civil::add_alignment(&mut doc, "AL1", &[v(0.0, 0.0), v(100.0, 0.0)], None).unwrap();
+        let p = crate::classes::civil::add_profile(&mut doc, al, "P1", &[v(0.0, 10.0), v(100.0, 15.0)], &[], None).unwrap();
+        let [sub, code_set] = [(); 2].map(|_| doc.allocate_handle());
+        let asm = assembly(&mut doc, sub.value(), code_set.value());
+        let region = |name: &str, start, end| CorridorRegion { name: name.into(), assembly: asm.value(), start, end, frequency: RegionFrequency::default(), targets: vec![] };
+        let line = CorridorBaseline { name: "BL1".into(), feature_line: 0, alignment: al.value(), profile: p.value(), regions: vec![region("RG1", 0.0, 40.0), region("RG2", 40.0, 90.0)], stations: vec![], built: false };
+        let c = add_corridor_with(&mut doc, &CorridorDefinition { name: "COR1".into(), baselines: vec![line], ..CorridorDefinition::default() }, None).unwrap();
+        (doc, c)
+    }
+
+    /// The same corridor with its regions locked to the alignment's
+    /// geometry.
+    fn locked_region_corridor() -> (CadDocument, Handle) {
+        let v = Vector2::new;
+        let mut doc = CadDocument::new();
+        doc.version = DxfVersion::AC1032;
+        let al = crate::classes::civil::add_alignment(&mut doc, "AL1", &[v(0.0, 0.0), v(100.0, 0.0)], None).unwrap();
+        let p = crate::classes::civil::add_profile(&mut doc, al, "P1", &[v(0.0, 10.0), v(100.0, 15.0)], &[], None).unwrap();
+        let [sub, code_set] = [(); 2].map(|_| doc.allocate_handle());
+        let asm = assembly(&mut doc, sub.value(), code_set.value());
+        let region = |name: &str, start, end| CorridorRegion { name: name.into(), assembly: asm.value(), start, end, frequency: RegionFrequency::default(), targets: vec![] };
+        let line = CorridorBaseline { name: "BL1".into(), feature_line: 0, alignment: al.value(), profile: p.value(), regions: vec![region("RG1", 0.0, 40.0), region("RG2", 40.0, 90.0)], stations: vec![], built: false };
+        let c = add_corridor_with(&mut doc, &CorridorDefinition { name: "COR1".into(), geometry_lock: true, baselines: vec![line], ..CorridorDefinition::default() }, None).unwrap();
+        (doc, c)
+    }
+
+    fn raw_record(doc: &CadDocument, c: Handle) -> Vec<u8> {
+        arch(doc, c).unwrap().raw_dwg_data.clone().unwrap()
+    }
+
+    fn bit_at(data: &[u8], i: usize) -> u8 {
+        (data[i / 8] >> (7 - i % 8)) & 1
+    }
+
+
+    /// A built corridor record (the reader tests' template): its regions
+    /// come with built stations, which no writer here writes again.
+    fn built_corridor_doc() -> (CadDocument, Handle) {
+        let mut doc = CadDocument::new();
+        doc.version = DxfVersion::AC1032;
+        let handle = doc.allocate_handle();
+        let common = EntityCommon { handle, owner_handle: doc.header.model_space_block_handle, layer: "0".into(), layer_handle: doc.layers.get("0").map(|l| l.handle), ..EntityCommon::default() };
+        let bl80 = "01 01010000";
+        let zero = "10";
+        let one = "01 00000001";
+        let guid = "0".repeat(128);
+        let object = format!("{bl80} {bl80} 00 00000000 00000000 10111110 00000100");
+        let assembly_bits = format!("{object} {object} {zero} {zero} {zero} {zero}");
+        let station = format!("{zero} {guid} {zero} {zero} {zero} {zero} {assembly_bits} {zero} 01 00010011");
+        let region = format!(
+            "0 {guid} {zero} {zero} {zero} {zero} {assembly_bits}
+             {zero} 01 00 {zero} {zero} {zero} {zero} {zero} {zero}
+             {guid} {zero} {zero} {zero} {zero} {zero} 000 {one}"
+        );
+        let baseline = format!("{station} {region} 0 {guid} {one} {one} {one} {zero} 01 {zero} 01 0");
+        let main = format!(
+            "{bl80} {zero} {bl80} {bl80} {zero} {zero} {zero} 0000 00000000
+             00 {guid} 00 01010010 {one} 00 {zero} {zero} {zero} {zero} {zero}
+             01 00100000 01001000 00010000 0 000001 {one}
+             {baseline} 1 10 0 {guid} 10 {one} {one} {baseline} 1 10 0 {guid}"
+        );
+        let strings = ["AeccImpCorridor", "", "Corridor", ""].iter().map(|s| s.to_string()).collect();
+        let encoded: String = main.chars().filter(|bit| matches!(bit, '0' | '1')).collect();
+        put_entity(&mut doc, "AECC_CORRIDOR", common, |w| bits(w, &encoded), Body { strings, refs: vec![] }).unwrap();
+        (doc, handle)
+    }
+
+    /// Moving a region's start takes the region before it with it (the
+    /// application's recorded form: only the two station words change,
+    /// the record's other bytes stay) and reads back and round-trips with
+    /// the new stations.
+    #[test]
+    fn region_stations_edit_in_place() {
+        let (mut doc, c) = two_region_corridor();
+        let before = raw_record(&doc, c);
+        set_corridor_region_stations(&mut doc, c, 1, 30.0, 90.0).unwrap();
+        let after = raw_record(&doc, c);
+        assert_eq!(before.len(), after.len());
+        // Only the two changed station words differ: RG2's start and, with
+        // it, RG1's end (40 to 30); each a two-bit selector plus 64 bits,
+        // of which only the bits where the two doubles differ are written.
+        let diff: Vec<usize> = (0..before.len() * 8).filter(|i| bit_at(&before, *i) != bit_at(&after, *i)).collect();
+        assert!(!diff.is_empty());
+        let (data, start, end) = arch(&doc, c).unwrap().main_stream().unwrap();
+        let map = crate::classes::civil::corridor::region_stations(data, start, end).unwrap();
+        // region 1's start and, dragged with it, region 0's end:
+        let moved = [map.stations[1][0], map.stations[0][1]];
+        let untouched = [map.stations[0][0], map.stations[1][1]];
+        let len = |(_, form)| if form == 0 { 66 } else { 2 };
+        for (at, form) in untouched {
+            assert!(!diff.iter().any(|i| (at..at + len((at, form))).contains(i)));
+        }
+        for (at, form) in moved {
+            assert!(diff.iter().any(|i| (at..at + len((at, form))).contains(i)));
+        }
+        let in_span = |i: usize| moved.iter().any(|&(at, _)| (at..at + 66).contains(&i));
+        assert!(diff.iter().all(|i| in_span(*i)));
+        let def = arch(&doc, c).unwrap().corridor_definition().unwrap();
+        let stations: Vec<(f64, f64)> = def.baselines[0].regions.iter().map(|r| (r.start, r.end)).collect();
+        assert_eq!(stations, vec![(0.0, 30.0), (30.0, 90.0)]);
+        assert_eq!([def.baselines[0].regions[0].name.as_str(), def.baselines[0].regions[1].name.as_str()], ["RG1", "RG2"]);
+        let path = std::env::temp_dir().join(format!("civil-corridor-set-{}.dwg", std::process::id()));
+        DwgWriter::write_to_file(&path, &doc).unwrap();
+        let back = DwgReader::from_file(&path).unwrap().read().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(arch(&back, c).unwrap().corridor_definition(), Some(def));
+    }
+
+    /// A region edit away from the ends of its baseline: the neighbours
+    /// keep their far ends and take the moved boundary, as the
+    /// application's contiguous regions do.
+    #[test]
+    fn region_station_edit_moves_the_neighbours_to_the_boundary() {
+        let (mut doc, c) = two_region_corridor();
+        set_corridor_region_stations(&mut doc, c, 0, 0.0, 60.0).unwrap();
+        let def = arch(&doc, c).unwrap().corridor_definition().unwrap();
+        let stations: Vec<(f64, f64)> = def.baselines[0].regions.iter().map(|r| (r.start, r.end)).collect();
+        assert_eq!(stations, vec![(0.0, 60.0), (60.0, 90.0)]);
+    }
+
+    /// The named refusals.
+    #[test]
+    fn region_station_edits_out_of_form_are_refused() {
+        let (mut doc, c) = two_region_corridor();
+        // a region index past the corridor's regions
+        assert!(set_corridor_region_stations(&mut doc, c, 2, 10.0, 20.0).is_err());
+        // a start at or after its end
+        assert!(set_corridor_region_stations(&mut doc, c, 1, 50.0, 50.0).is_err());
+        // the first region's start and the last region's end are the
+        // baseline's own
+        assert!(set_corridor_region_stations(&mut doc, c, 0, 10.0, 40.0).is_err());
+        assert!(set_corridor_region_stations(&mut doc, c, 1, 40.0, 80.0).is_err());
+        // a corridor whose regions are locked to their alignments' geometry
+        let (mut locked, lc) = locked_region_corridor();
+        assert!(set_corridor_region_stations(&mut locked, lc, 1, 30.0, 90.0).is_err());
+        // a corridor that holds built stations
+        let (mut built, bc) = built_corridor_doc();
+        assert!(set_corridor_region_stations(&mut built, bc, 0, 10.0, 20.0).is_err());
+    }
+
+    /// A boundary that overtakes a neighbouring region's own start or end
+    /// is refused (the regions would cross).
+    #[test]
+    fn region_station_edits_that_cross_are_refused() {
+        let v = Vector2::new;
+        let mut doc = CadDocument::new();
+        doc.version = DxfVersion::AC1032;
+        let al = crate::classes::civil::add_alignment(&mut doc, "AL1", &[v(0.0, 0.0), v(100.0, 0.0)], None).unwrap();
+        let p = crate::classes::civil::add_profile(&mut doc, al, "P1", &[v(0.0, 10.0), v(100.0, 15.0)], &[], None).unwrap();
+        let [sub, code_set] = [(); 2].map(|_| doc.allocate_handle());
+        let asm = assembly(&mut doc, sub.value(), code_set.value());
+        let region = |name: &str, start, end| CorridorRegion { name: name.into(), assembly: asm.value(), start, end, frequency: RegionFrequency::default(), targets: vec![] };
+        let line = CorridorBaseline { name: "BL1".into(), feature_line: 0, alignment: al.value(), profile: p.value(), regions: vec![region("RG1", 0.0, 30.0), region("RG2", 30.0, 60.0), region("RG3", 60.0, 90.0)], stations: vec![], built: false };
+        let c = add_corridor_with(&mut doc, &CorridorDefinition { name: "COR1".into(), baselines: vec![line], ..CorridorDefinition::default() }, None).unwrap();
+        // RG3's start over RG2's start
+        assert!(set_corridor_region_stations(&mut doc, c, 2, 20.0, 90.0).is_err());
+        // RG1's end over RG3's end
+        assert!(set_corridor_region_stations(&mut doc, c, 0, 0.0, 70.0).is_err());
     }
 }

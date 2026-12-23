@@ -113,7 +113,7 @@ fn double_at(data: &[u8], at: usize) -> Option<f64> {
 }
 
 /// Reads the class body's gate: the shared head words and schema word.
-pub(super) fn body_gate(bits: &mut Bits) -> Option<()> {
+pub(super) fn body_gate(bits: &mut Bits<'_>) -> Option<()> {
     for want in [80i32, 0, 80, 80, 0] {
         (bits.bit_long()? == want).then_some(())?;
     }
@@ -213,6 +213,7 @@ pub(super) fn entity(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fmt::Write as _;
 
     /// Appends a NUL-terminated UTF-16 string.
     fn push_text(blob: &mut Vec<u8>, text: &str) {
@@ -294,10 +295,10 @@ mod tests {
     /// The class body head: the five shared words and the schema word.
     fn body_bytes() -> Vec<u8> {
         let mut bits = String::new();
-        let mut word = |value: u32, bits: &mut String| {
+        let word = |value: u32, bits: &mut String| {
             bits.push_str("00");
             for b in value.to_le_bytes() {
-                bits.push_str(&format!("{b:08b}"));
+                write!(bits, "{b:08b}").unwrap();
             }
         };
         for v in [80u32, 0, 80, 80, 0] {
@@ -313,7 +314,7 @@ mod tests {
             .filter(|b| **b == b'0' || **b == b'1')
             .enumerate()
             .fold(Vec::new(), |mut out, (index, b)| {
-                let bit = (b - b'0') as u8;
+                let bit = b - b'0';
                 let byte = index / 8;
                 if byte >= out.len() {
                     out.push(0);

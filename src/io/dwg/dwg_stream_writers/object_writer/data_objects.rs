@@ -15,7 +15,7 @@ fn has_subentity_path(reference: &BreakPointReference) -> bool {
         || reference.subentity_reserved != 0
 }
 
-impl<'a> DwgObjectWriter<'a> {
+impl DwgObjectWriter<'_> {
     pub(super) fn write_data_object(&mut self, object: &DataObject) {
         let type_code = match &object.data {
             DataObjectData::Dummy => common::OBJ_DUMMY,
@@ -44,6 +44,11 @@ impl<'a> DwgObjectWriter<'a> {
             } else {
                 object.reactors.clone()
             };
+            // The rewrite below replaces what write_common_non_entity_data
+            // already put in the handle stream; keep its live-handle filter
+            // (5592115a), or a handle that will not be in the file takes a
+            // live reactor's slot in the main stream's count.
+            let reactors = self.live_reactors(&reactors);
             let xdictionary = object.xdictionary_handle.or_else(|| {
                 self.document
                     .xdic_by_handle
@@ -201,7 +206,7 @@ mod tests {
     use super::*;
     use crate::io::dwg::dwg_stream_readers::merged_reader::DwgMergedReader;
     use crate::io::dwg::dwg_stream_readers::object_reader::DwgObjectReader;
-    use crate::objects::{BreakData, BreakPointReference};
+    use crate::objects::BreakData;
     use crate::types::{DxfVersion, Handle, Vector3};
     use crate::CadDocument;
 

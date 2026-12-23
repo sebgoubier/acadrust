@@ -62,16 +62,16 @@ pub enum AssociativeData {
     #[default]
     Unknown,
     Dependency(AssocDependency),
-    ValueDependency(AssocValueDependency),
-    GeomDependency(AssocGeomDependency),
-    SurfaceActionBody(AssocSurfaceActionBody),
+    ValueDependency(Box<AssocValueDependency>),
+    GeomDependency(Box<AssocGeomDependency>),
+    SurfaceActionBody(Box<AssocSurfaceActionBody>),
     Action(AssocAction),
-    Network(AssocNetwork),
-    AnnotationActionBody(AssocAnnotationActionBody),
+    Network(Box<AssocNetwork>),
+    AnnotationActionBody(Box<AssocAnnotationActionBody>),
     PersSubentManager(AssocPersSubentManager),
     EdgeActionParam(AssocEdgeActionParam),
-    ConstraintGroup(Assoc2dConstraintGroup),
-    Variable(AssocVariable),
+    ConstraintGroup(Box<Assoc2dConstraintGroup>),
+    Variable(Box<AssocVariable>),
     ActionParam(AssocActionParam),
     CompoundActionParam(AssocCompoundActionParam),
     OsnapPointRefActionParam(AssocOsnapPointRefActionParam),
@@ -81,15 +81,15 @@ pub enum AssociativeData {
     DimDependencyBody(AssocDimDependencyBody),
     FaceActionParam(AssocFaceActionParam),
     VertexActionParam(AssocVertexActionParam),
-    AsmBodyActionParam(AssocAsmBodyActionParam),
+    AsmBodyActionParam(Box<AssocAsmBodyActionParam>),
     ArrayParameters(AssocArrayParameters),
-    ArrayActionBody(AssocArrayActionBody),
-    ArrayModifyActionBody(AssocArrayModifyActionBody),
+    ArrayActionBody(Box<AssocArrayActionBody>),
+    ArrayModifyActionBody(Box<AssocArrayModifyActionBody>),
     DimensionAssociation(AssocDimensionAssociation),
     PersSubentManagerStatic(PersSubentManager),
     ViewRepActionBody(AssocViewRepActionBody),
     ViewObjectActionParam(AssocViewObjectActionParam),
-    ViewRepHatchManager(AssocViewRepHatchManager),
+    ViewRepHatchManager(Box<AssocViewRepHatchManager>),
     ViewRepHatchActionParam(AssocViewRepHatchActionParam),
     ViewLabelActionParam(AssocViewLabelActionParam),
     SmartCenterActionBody(AssocSmartCenterActionBody),
@@ -402,10 +402,10 @@ impl AssociativeData {
                 single_dependency: value,
                 ..
             })
-            | Self::AsmBodyActionParam(AssocAsmBodyActionParam {
-                single_dependency: value,
-                ..
-            }) => visit_single_dependency(value, visit),
+            => visit_single_dependency(value, visit),
+            Self::AsmBodyActionParam(param) => {
+                visit_single_dependency(&mut param.single_dependency, visit)
+            }
             Self::ArrayParameters(value) => {
                 visit_array_items(&mut value.items, visit);
             }
@@ -832,6 +832,37 @@ pub struct AssocAnnotationBase {
     pub parameter_body: AssocParamBasedActionBody,
     pub version: i16,
     pub dependency: Handle,
+}
+
+impl AssocAnnotationBase {
+    /// The annotation's version and dependency in the layout from R2013
+    /// (after the action body version): as read, or, for a body read in the
+    /// older layout, the empty-value marker and dependency its parameter-based
+    /// body holds in their place.
+    pub(crate) fn later_fields(&self) -> (i16, Handle) {
+        let older = &self.parameter_body;
+        if self.version == 0
+            && self.dependency.is_null()
+            && *older != AssocParamBasedActionBody::default()
+        {
+            return (older.empty_value_marker as i16, older.dependency);
+        }
+        (self.version, self.dependency)
+    }
+
+    /// The parameter-based body in the layout before R2013: as read, or, for
+    /// a body read in the later layout, one holding only its version and
+    /// dependency.
+    pub(crate) fn older_body(&self) -> std::borrow::Cow<'_, AssocParamBasedActionBody> {
+        if self.parameter_body != AssocParamBasedActionBody::default() {
+            return std::borrow::Cow::Borrowed(&self.parameter_body);
+        }
+        std::borrow::Cow::Owned(AssocParamBasedActionBody {
+            empty_value_marker: i32::from(self.version),
+            dependency: self.dependency,
+            ..AssocParamBasedActionBody::default()
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1405,6 +1436,31 @@ impl AssocDimensionReference {
     /// an object to name.
     pub fn stores_intersection_subentity(osnap_type: u8, object_count: usize) -> bool {
         Self::stores_intersection(osnap_type) && object_count > 0
+    }
+}
+
+/// The object snaps a dimension's point can follow, with the osnap type an
+/// `AcDbOsnapPointRef` stores for each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DimensionOsnap {
+    /// A line's start (parameter 0), an arc's (its start angle) or a
+    /// polyline segment's: osnap type 13.
+    Start,
+    /// A line's end (parameter 1), an arc's (its end angle) or a polyline
+    /// segment's: osnap type 1.
+    End,
+    /// An arc's or circle's centre: osnap type 3.
+    Center,
+}
+
+impl DimensionOsnap {
+    /// The osnap type stored for this snap.
+    pub fn osnap_type(self) -> u8 {
+        match self {
+            Self::Start => 13,
+            Self::End => 1,
+            Self::Center => 3,
+        }
     }
 }
 

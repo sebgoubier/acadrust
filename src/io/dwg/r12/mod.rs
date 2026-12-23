@@ -32,6 +32,7 @@ use self::header::{
     EXTRA_ENTITIES_END,
 };
 use self::traversal::{reassemble_sections, SectionRecords};
+use std::fmt::Write as _;
 
 fn section_records(
     data: &[u8],
@@ -71,9 +72,9 @@ fn section_records(
         });
     }
     let field_start = usize::try_from(field_start)
-        .map_err(|_| DxfError::InvalidFormat("AC1009 section offset overflow".into()))?;
+        .map_err(|_out_of_range| DxfError::InvalidFormat("AC1009 section offset overflow".into()))?;
     let content_size = usize::try_from(content_size)
-        .map_err(|_| DxfError::InvalidFormat("AC1009 section size overflow".into()))?;
+        .map_err(|_out_of_range| DxfError::InvalidFormat("AC1009 section size overflow".into()))?;
     let start = field_start
         .checked_sub(prelude)
         .ok_or_else(|| DxfError::InvalidFormat("AC1009 section starts before file".into()))?;
@@ -183,9 +184,9 @@ fn table_section_to_dxf(
         out.push_str(if index == 0 {
             "BLOCK_RECORD"
         } else {
-            crate::io::dwg::r12::header::TABLE_NAMES[index]
+            header::TABLE_NAMES[index]
         });
-        out.push_str(&format!("\n5\n{:X}", handles.control(index)));
+        write!(out, "\n5\n{:X}", handles.control(index)).unwrap();
         out.push_str("\n70\n");
         out.push_str(&rows.len().to_string());
         out.push('\n');
@@ -411,7 +412,7 @@ pub(crate) fn read_document(
         .map(|layer| (crate::tables::normalize_name(&layer.name), layer.handle))
         .collect();
     for entity in document.entities_mut_keep_raw() {
-        if let crate::entities::EntityType::Viewport(viewport) = entity {
+        if let EntityType::Viewport(viewport) = entity {
             crate::io::dwg::legacy_viewport::restore_r12(viewport, |name| {
                 layer_handles
                     .get(&crate::tables::normalize_name(name))
@@ -488,7 +489,7 @@ pub(crate) fn read_document(
             .and_then(|record| u64::from_str_radix(record.string(5), 16).ok())
             .map(Handle::new)
             .unwrap_or(Handle::NULL);
-        if let Some(crate::entities::EntityType::Viewport(viewport)) =
+        if let Some(EntityType::Viewport(viewport)) =
             document.get_entity_mut(vx.viewport)
         {
             viewport.status.is_on = vx.is_on;
@@ -591,7 +592,7 @@ fn adopt_distinct_block_names(
 ) -> HashMap<u32, String> {
     // Only duplicated table names lose their index identity. A unique name
     // stays as stored so a differing BLOCK string cannot rename another block.
-    let mut counts = std::collections::HashMap::<String, usize>::new();
+    let mut counts = HashMap::<String, usize>::new();
     for row in rows.iter() {
         *counts
             .entry(row.string(2).to_ascii_uppercase())
@@ -777,8 +778,8 @@ fn prepare_compound_handles(document: &CadDocument, records: &mut [EntityRecord]
         if matches!(record.kind.as_str(), "INSERT" | "POLYLINE") {
             let handle = u64::from_str_radix(record.string(5), 16).unwrap_or(0);
             seqend = match document.get_entity(Handle::new(handle)) {
-                Some(crate::entities::EntityType::Insert(insert)) => insert.seqend_handle,
-                Some(crate::entities::EntityType::PolyfaceMesh(mesh)) => mesh.seqend_handle,
+                Some(EntityType::Insert(insert)) => insert.seqend_handle,
+                Some(EntityType::PolyfaceMesh(mesh)) => mesh.seqend_handle,
                 _ => None,
             };
         } else if record.kind == "SEQEND" {
@@ -796,7 +797,7 @@ fn prepare_viewport_xdata(document: &CadDocument, records: &mut [EntityRecord]) 
         .filter(|record| record.kind == "VIEWPORT")
     {
         let handle = u64::from_str_radix(record.string(5), 16).unwrap_or(0);
-        if let Some(crate::entities::EntityType::Viewport(viewport)) =
+        if let Some(EntityType::Viewport(viewport)) =
             document.get_entity(Handle::new(handle))
         {
             let mut native = EntityRecord::new("VIEWPORT");
@@ -879,7 +880,7 @@ fn header_references(
                 ))
             })?;
         i16::try_from(index)
-            .map_err(|_| DxfError::InvalidFormat("AC1009 header table index exceeds 32767".into()))
+            .map_err(|_out_of_range| DxfError::InvalidFormat("AC1009 header table index exceeds 32767".into()))
     };
     let layer = document
         .layers
@@ -995,7 +996,7 @@ pub(crate) fn write_document(document: &CadDocument) -> Result<Vec<u8>> {
         entities_start,
         document.header.code_page.as_str(),
     )?;
-    let encoded_len = u32::try_from(encoded_entities.len()).map_err(|_| {
+    let encoded_len = u32::try_from(encoded_entities.len()).map_err(|_out_of_range| {
         DxfError::InvalidFormat("AC1009 entity section exceeds 32-bit offsets".into())
     })?;
     let entities_end = entities_start.checked_add(encoded_len).ok_or_else(|| {
@@ -1008,7 +1009,7 @@ pub(crate) fn write_document(document: &CadDocument) -> Result<Vec<u8>> {
         blocks_start,
         document.header.code_page.as_str(),
     )?;
-    let encoded_blocks_len = u32::try_from(encoded_blocks.len()).map_err(|_| {
+    let encoded_blocks_len = u32::try_from(encoded_blocks.len()).map_err(|_out_of_range| {
         DxfError::InvalidFormat("AC1009 block section exceeds 32-bit offsets".into())
     })?;
     let extras_start = blocks_start
@@ -1030,7 +1031,7 @@ pub(crate) fn write_document(document: &CadDocument) -> Result<Vec<u8>> {
             let address = addresses.get(&vx.viewport).ok_or_else(|| {
                 DxfError::InvalidFormat("AC1009 VX references a missing viewport entity".into())
             })?;
-            let address = u16::try_from(*address).map_err(|_| {
+            let address = u16::try_from(*address).map_err(|_out_of_range| {
                 DxfError::InvalidFormat("AC1009 VX viewport address exceeds 65535".into())
             })?;
             row.pairs.retain(|(code, _)| *code != 90);
@@ -1059,7 +1060,7 @@ pub(crate) fn write_document(document: &CadDocument) -> Result<Vec<u8>> {
         };
         table_bytes.extend_from_slice(&payload);
         table_address = table_address
-            .checked_add(u32::try_from(payload.len()).map_err(|_| {
+            .checked_add(u32::try_from(payload.len()).map_err(|_out_of_range| {
                 DxfError::InvalidFormat("AC1009 table section exceeds 32-bit offsets".into())
             })?)
             .ok_or_else(|| {
@@ -1071,7 +1072,7 @@ pub(crate) fn write_document(document: &CadDocument) -> Result<Vec<u8>> {
         })?;
     }
     let aux_address = tables_start
-        .checked_add(u32::try_from(table_bytes.len()).map_err(|_| {
+        .checked_add(u32::try_from(table_bytes.len()).map_err(|_out_of_range| {
             DxfError::InvalidFormat("AC1009 table section exceeds 32-bit offsets".into())
         })?)
         .ok_or_else(|| {

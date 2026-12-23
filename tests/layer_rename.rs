@@ -45,8 +45,8 @@ fn rename_layer_rejections_leave_document_unchanged() {
     line.common.layer = "First".to_string();
     let entity_handle = document.add_entity(EntityType::Line(line)).unwrap();
 
-    assert!(document.rename_layer("First", "Second").is_err());
-    assert!(document.rename_layer("0", "Zero").is_err());
+    document.rename_layer("First", "Second").unwrap_err();
+    document.rename_layer("0", "Zero").unwrap_err();
 
     assert!(document.layers.contains("First"));
     assert!(document.layers.contains("Second"));
@@ -139,4 +139,78 @@ fn rename_layer_drops_raw_xdata_when_handle_is_repaired() {
         .extended_data
         .raw_dwg_eed
         .is_empty());
+}
+
+#[test]
+fn rename_layer_reaches_the_attributes_of_a_block_reference() {
+    let mut document = CadDocument::new();
+    document.layers.add(Layer::new("A")).unwrap();
+    let mut insert =
+        acadrust::entities::Insert::new("*Model_Space", acadrust::Vector3::new(0.0, 0.0, 0.0));
+    let mut attribute = acadrust::entities::AttributeEntity::default();
+    attribute.common.layer = "A".into();
+    insert.attributes.push(attribute);
+    let handle = document.add_entity(EntityType::Insert(insert)).unwrap();
+    document.rename_layer("A", "B").unwrap();
+    let Some(EntityType::Insert(insert)) = document.get_entity(handle) else {
+        panic!("insert")
+    };
+    assert_eq!(insert.attributes[0].common.layer, "B");
+}
+
+#[test]
+fn rename_layer_reaches_the_extended_data_of_an_attribute() {
+    let mut document = CadDocument::new();
+    document.layers.add(Layer::new("A")).unwrap();
+    let mut insert = acadrust::entities::Insert::new("*Model_Space", acadrust::Vector3::ZERO);
+    let mut attribute = acadrust::entities::AttributeEntity::default();
+    let mut record = ExtendedDataRecord::new("ACAD");
+    record.add_value(XDataValue::LayerName("A".into()));
+    attribute.common.extended_data.add_record(record);
+    insert.attributes.push(attribute);
+    let handle = document.add_entity(EntityType::Insert(insert)).unwrap();
+    document.rename_layer("A", "B").unwrap();
+    let Some(EntityType::Insert(insert)) = document.get_entity(handle) else {
+        panic!("insert")
+    };
+    let record = &insert.attributes[0].common.extended_data.records()[0];
+    assert!(matches!(&record.values[0], XDataValue::LayerName(name) if name == "B"));
+}
+
+#[test]
+fn renaming_many_at_once_matches_renaming_one_at_a_time() {
+    let build = || {
+        let mut document = CadDocument::new();
+        for name in ["A", "B", "C"] {
+            document.layers.add(Layer::new(name)).unwrap();
+            let mut line = Line::new();
+            line.common.layer = name.to_string();
+            document.add_entity(EntityType::Line(line)).unwrap();
+        }
+        document.header.current_layer_name = "B".into();
+        document
+    };
+    // a chain: A leaves its name free for B
+    let renames = [("A", "X"), ("B", "A"), ("C", "c")];
+    let mut one = build();
+    let singly: Vec<_> = renames
+        .iter()
+        .map(|(old, new)| one.rename_layer(old, new).unwrap())
+        .collect();
+    let mut all = build();
+    assert_eq!(all.rename_layers(&renames).unwrap(), singly);
+    let layers = |d: &CadDocument| d.entities().map(|e| e.common().layer.clone()).collect::<Vec<_>>();
+    assert_eq!(layers(&all), ["X", "A", "c"]);
+    assert_eq!(layers(&all), layers(&one));
+    assert_eq!(all.header.current_layer_name, "A");
+}
+
+#[test]
+fn a_refused_rename_in_a_batch_changes_nothing() {
+    let mut document = CadDocument::new();
+    document.layers.add(Layer::new("A")).unwrap();
+    document.layers.add(Layer::new("B")).unwrap();
+    let before = document.clone();
+    document.rename_layers(&[("A", "X"), ("B", "x")]).unwrap_err();
+    assert_eq!(document, before);
 }

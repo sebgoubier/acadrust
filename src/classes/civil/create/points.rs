@@ -2,7 +2,7 @@
 
 use super::groups::{all_points_query, refresh_groups, set_query, write_group, write_group_node, Entry, Group, ALL_POINTS_ID};
 use super::support::*;
-use crate::classes::civil::cogo::key_code;
+use crate::classes::civil::cogo::{self, key_code};
 use crate::classes::civil::{CogoPoint, PropertyValue};
 use crate::entities::{EntityCommon, EntityType, ExtendedEntityData};
 use crate::error::DxfError;
@@ -146,6 +146,8 @@ fn write_database<'a>(doc: &mut CadDocument, handle: Handle, root: Handle, point
     let mut refs: Vec<Ref> = styled.iter().map(|p| hard_pointer(p.style)).collect();
     refs.extend(labelled.iter().map(|p| hard_pointer(p.label_style)));
     refs.push(soft_pointer(class_node));
+    let text_overrides: Vec<&CogoPoint> = points.iter().filter(|p| !p.label_text_overrides.is_empty()).collect();
+    refs.extend(text_overrides.iter().flat_map(|p| &p.label_text_overrides).map(|o| soft_pointer(o.component)));
     let mut strings = vec![String::new()];
     strings.extend(formatted.iter().map(|p| p.description_format.clone().unwrap_or_default()));
     for _ in 0..2 {
@@ -168,6 +170,7 @@ fn write_database<'a>(doc: &mut CadDocument, handle: Handle, root: Handle, point
             _ => None,
         }));
     }
+    strings.extend(text_overrides.iter().flat_map(|p| &p.label_text_overrides).map(|o| o.text.clone()));
     let list = |w: &mut DwgMergedWriter, v: &[&CogoPoint]| {
         w.write_bit_long(v.len() as i32);
         for p in v {
@@ -192,7 +195,7 @@ fn write_database<'a>(doc: &mut CadDocument, handle: Handle, root: Handle, point
                 w.write_bit_double(p.position.y);
                 w.write_bit_double(p.position.z);
                 w.write_bit_long(p.number as i32);
-                w.write_bit_short(0x0420);
+                w.write_bit_short((cogo::RECORD_MARKER ^ p.marker_flags) as i16);
             }
             list(w, &styled);
             list(w, &labelled);
@@ -216,7 +219,42 @@ fn write_database<'a>(doc: &mut CadDocument, handle: Handle, root: Handle, point
                 w.write_bit_long(*tag);
             }
             for (k, slot) in slots.iter().enumerate() {
-                if super::super::cogo::OVERRIDE_SLOTS.contains(&k) {
+                if k == cogo::LABEL_OFFSET_SLOT {
+                    let set: Vec<&CogoPoint> = points.iter().filter(|p| !p.label_offsets.is_empty()).collect();
+                    w.write_bit_long(set.len() as i32);
+                    for p in set {
+                        w.write_bit_long(p.number as i32);
+                        w.write_bit_long(p.label_offsets.len() as i32);
+                        for (component, offset) in &p.label_offsets {
+                            w.write_bit_long(*component);
+                            w.write_bit_double(offset.x);
+                            w.write_bit_double(offset.y);
+                            w.write_bit_double(offset.z);
+                        }
+                    }
+                    continue;
+                }
+                if k == cogo::LABEL_TEXT_SLOT {
+                    w.write_bit_long(text_overrides.len() as i32);
+                    for p in &text_overrides {
+                        w.write_bit_long(p.number as i32);
+                        w.write_bit_long(p.label_text_overrides.len() as i32);
+                        for o in &p.label_text_overrides {
+                            w.write_bit_long(o.justification);
+                        }
+                    }
+                    continue;
+                }
+                if k == cogo::LEADER_SLOT {
+                    let set: Vec<(u32, i32)> = points.iter().filter_map(|p| p.leader_attachment.map(|a| (p.number, a))).collect();
+                    w.write_bit_long(set.len() as i32);
+                    for (number, a) in set {
+                        w.write_bit_long(number as i32);
+                        w.write_bit_long(a);
+                    }
+                    continue;
+                }
+                if cogo::OVERRIDE_SLOTS.contains(&k) {
                     let set: Vec<(u32, f64)> = points.iter().filter_map(|p| p.overrides.get(k).map(|v| (p.number, v))).collect();
                     w.write_bit_long(set.len() as i32);
                     for (number, v) in set {
@@ -330,6 +368,81 @@ pub fn add_cogo_point(
     put_point(doc, None, number, layer)
 }
 
+/// Adds many COGO points at once: as [`add_cogo_point`] for each, but the
+/// point database and its groups are read and written once, so a point
+/// file of tens of thousands of points takes one pass instead of one per
+/// point. A point's number is `None`, zero, or one already used (in the
+/// drawing or earlier in `new`) takes the number after the highest so far.
+/// Each point gets the default styles and `layer`. Returns the handles in
+/// the order of `new`.
+pub fn add_cogo_points(
+    doc: &mut CadDocument,
+    new: &[(Option<u32>, Vector3, Option<&str>)],
+    layer: Option<&str>,
+) -> Result<Vec<Handle>, DxfError> {
+    if new.iter().any(|(_, p, _)| !finite(*p)) {
+        return Err(invalid("point position must be finite"));
+    }
+    if layer.is_some_and(|l| doc.layers.get(l).is_none()) {
+        return Err(invalid("layer does not exist"));
+    }
+    if new.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut points = cogo_points(doc);
+    let mut used: std::collections::HashSet<u32> = points.iter().map(|p| p.number).collect();
+    let mut highest = used.iter().copied().max().unwrap_or(0);
+    let s = support(doc)?;
+    let mut numbers = Vec::with_capacity(new.len());
+    for &(number, position, description) in new {
+        let number = match number.filter(|n| *n != 0 && !used.contains(n)) {
+            Some(n) => n,
+            None => highest + 1,
+        };
+        if number > i32::MAX as u32 {
+            return Err(invalid("point number is too large"));
+        }
+        used.insert(number);
+        highest = highest.max(number);
+        numbers.push(number);
+        points.push(CogoPoint {
+            number,
+            position,
+            style: s.defaults.point_style,
+            label_style: s.defaults.label_style,
+            description: description.map(str::to_string),
+            name: None,
+            description_format: None,
+            ..Default::default()
+        });
+    }
+    store(doc, &s, &points)?;
+    let layer = layer.unwrap_or("0");
+    let layer_handle = doc.layers.get(layer).map(|l| l.handle).ok_or_else(|| invalid("layer does not exist"))?;
+    let commons = numbers
+        .iter()
+        .map(|_| EntityCommon {
+            handle: doc.allocate_handle(),
+            owner_handle: doc.header.model_space_block_handle,
+            layer: layer.into(),
+            layer_handle: Some(layer_handle),
+            ..EntityCommon::default()
+        })
+        .collect();
+    let body = Body { refs: Vec::new(), strings: Vec::new() };
+    put_new_entities(
+        doc,
+        "AECC_COGO_POINT",
+        commons,
+        |i, w| {
+            w.write_bit_short(VERSION);
+            w.write_bit_long(numbers[i] as i32);
+            bits(w, "001010");
+        },
+        &body,
+    )
+}
+
 /// The stored elevation of a point made without one (`.` at the
 /// elevation prompt).
 pub const NO_ELEVATION: f64 = -1.0e20;
@@ -346,13 +459,13 @@ const KEY_POINT_LAYER: u32 = 0x0F00_5416;
 
 /// One key of a settings list: its key, value, the bit span of the value
 /// and, for a key that takes a reference, its index among those.
-struct SettingKey {
+pub(super) struct SettingKey {
     key: u32,
     value: crate::classes::civil::alignment::KeyValue,
     span: std::ops::Range<usize>,
     /// The key and its value.
-    whole: std::ops::Range<usize>,
-    reference: Option<usize>,
+    pub(super) whole: std::ops::Range<usize>,
+    pub(super) reference: Option<usize>,
 }
 
 /// The create-points settings node, its record and its settings list.
@@ -364,7 +477,7 @@ fn create_settings(doc: &CadDocument) -> Option<(Handle, NodeTail, Vec<SettingKe
 
 /// A settings node's record and its settings list: after the node's
 /// children, `BL 0, B 1, BL n, n x key` (keys as class keys).
-fn settings_keys(doc: &CadDocument, node: Handle) -> Option<(NodeTail, Vec<SettingKey>)> {
+pub(super) fn settings_keys(doc: &CadDocument, node: Handle) -> Option<(NodeTail, Vec<SettingKey>)> {
     use crate::classes::civil::alignment::{read_key, KeyValue};
     use crate::classes::civil::bits::Bits;
     let tail = read_node(doc, node)?;
@@ -553,8 +666,14 @@ pub fn point_creation_settings(doc: &CadDocument) -> Option<PointCreationSetting
 /// its text after the texts of the node's other text keys), the layer is
 /// the node's layer reference (`None` clears it). Fails when the drawing
 /// has no such node, or the layer does not exist.
+#[expect(clippy::string_slice, reason = "bit strings hold only '0' and '1'")]
 pub fn set_point_creation_settings(doc: &mut CadDocument, s: &PointCreationSettings) -> Result<(), DxfError> {
     let bad = || invalid("the create-points settings cannot be written");
+    // A drawing without points has no settings tree yet: write it, as the
+    // first point does.
+    if create_settings(doc).is_none() {
+        support(doc)?;
+    }
     let (node, tail, keys) = create_settings(doc).ok_or_else(bad)?;
     let layer = match &s.layer {
         Some(name) => doc.layers.get(name).map(|l| l.handle.value()).ok_or_else(|| invalid("layer does not exist"))?,
@@ -721,6 +840,134 @@ pub fn transformation_applied(doc: &CadDocument) -> Option<bool> {
     }
 }
 
+/// The precisions (decimal places) the drawing's ambient settings give
+/// each kind of value: the root settings' keys (measured: setting each of
+/// the nineteen to its own value changes its word alone; the metric
+/// template keeps distance 3, elevation 3, grade 2, slope 2, Corridor-5c
+/// acceleration 3, angle 4, area 2, coordinate 4, dimension 3, direction
+/// 6, distance 4, elevation 3, grade 3, grade/slope 3, grid coordinate 4,
+/// latitude/longitude 6, pressure 2, slope 3, speed 0, station 2, time 3,
+/// unitless 4, volume 2). `None` for a precision the drawing does not
+/// keep (the application's default applies).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AmbientPrecision {
+    pub distance: Option<u32>,
+    pub elevation: Option<u32>,
+    pub grade: Option<u32>,
+    pub slope: Option<u32>,
+    pub acceleration: Option<u32>,
+    pub angle: Option<u32>,
+    pub area: Option<u32>,
+    pub coordinate: Option<u32>,
+    pub dimension: Option<u32>,
+    pub direction: Option<u32>,
+    pub grade_slope: Option<u32>,
+    pub grid_coordinate: Option<u32>,
+    pub lat_long: Option<u32>,
+    pub pressure: Option<u32>,
+    pub speed: Option<u32>,
+    pub station: Option<u32>,
+    pub time: Option<u32>,
+    pub unitless: Option<u32>,
+    pub volume: Option<u32>,
+    /// How angles are written: 2707 decimal degrees (`0.5000`), 2708 the
+    /// degrees padded to three digits (`000.5000`) (measured: the metric
+    /// template keeps 2708, Corridor-5c 2707; direction and
+    /// latitude/longitude keep the same word beside theirs).
+    pub angle_format: Option<u32>,
+    /// How directions are written: 2468 decimal degrees (`30.000000
+    /// (d)`), 2469 degrees, minutes and seconds (`30°00'00"`), 2470 the
+    /// same spaced (`30° 00' 00"`), 2471 packed in a decimal (`30.0000
+    /// (dms)`) (measured: the format set to each in turn changes this word
+    /// alone).
+    pub direction_format: Option<u32>,
+}
+
+pub fn ambient_precision(doc: &CadDocument) -> AmbientPrecision {
+    use crate::classes::civil::alignment::KeyValue;
+    let node = doc.objects.iter().find_map(|(h, o)| match o {
+        crate::objects::ObjectType::Arch(a) if a.dxf_name == "AECC_ROOT_SETTINGS_NODE" => Some(*h),
+        _ => None,
+    });
+    let keys = node.and_then(|n| settings_keys(doc, n)).map(|k| k.1).unwrap_or_default();
+    let get = |key: u32| match keys.iter().find(|k| k.key == key)?.value {
+        KeyValue::Long(v) => u32::try_from(v).ok(),
+        _ => None,
+    };
+    AmbientPrecision {
+        distance: get(0x0103_4081),
+        elevation: get(0x0103_40C1),
+        grade: get(0x0103_4581),
+        slope: get(0x0103_4281),
+        acceleration: get(0x0103_4341),
+        angle: get(0x0103_4181),
+        area: get(0x0103_4101),
+        coordinate: get(0x0103_4041),
+        dimension: get(0x0103_4541),
+        direction: get(0x0103_41C1),
+        grade_slope: get(0x0103_4241),
+        grid_coordinate: get(0x0103_4061),
+        lat_long: get(0x0103_4201),
+        pressure: get(0x0103_47C1),
+        speed: get(0x0103_4301),
+        station: get(0x0103_42C1),
+        time: get(0x0103_46C1),
+        unitless: get(0x0103_4401),
+        volume: get(0x0103_4141),
+        angle_format: match keys.iter().find(|k| k.key == 0x0D03_4191).map(|k| &k.value) {
+            Some(KeyValue::Long(v)) => u32::try_from(*v).ok(),
+            _ => None,
+        },
+        direction_format: match keys.iter().find(|k| k.key == 0x0D03_41C3).map(|k| &k.value) {
+            Some(KeyValue::Long(v)) => u32::try_from(*v).ok(),
+            _ => None,
+        },
+    }
+}
+
+/// The weed vertices settings a drawing keeps (its `AeccWeedFeatures`
+/// command node), the values the Weed Vertices window starts with for
+/// feature lines from objects and from an alignment alike (measured: the
+/// metric template keeps angle 0.5 degrees, grade 0.2%, length 10 and 3D
+/// distance 0.1, which the window shows from objects; Corridor-5c keeps
+/// grade 0.01% and length 5, which it shows from an alignment and from
+/// objects). Angle in radians, grade as a ratio.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WeedSettings {
+    pub angle_on: bool,
+    pub angle: f64,
+    pub grade_on: bool,
+    pub grade: f64,
+    pub length_on: bool,
+    pub length: f64,
+    pub distance_on: bool,
+    pub distance: f64,
+}
+
+/// The drawing's weed vertices settings; `None` when the drawing has no
+/// such node.
+pub fn weed_settings(doc: &CadDocument) -> Option<WeedSettings> {
+    use crate::classes::civil::alignment::KeyValue;
+    let (_, keys) = settings_keys(doc, Handle::new(settings_node(doc, "AeccWeedFeatures")?.0))?;
+    let double = |key: u32| match keys.iter().find(|k| k.key == key)?.value {
+        KeyValue::Double(v) => Some(v),
+        _ => None,
+    };
+    // ponytail: the switches 0x133..0x136 are taken in the values' order
+    // (all on in every drawing measured).
+    let on = |key: u32| !matches!(keys.iter().find(|k| k.key == key).map(|k| &k.value), Some(KeyValue::Byte(0)));
+    Some(WeedSettings {
+        angle_on: on(0x0303_8133),
+        angle: double(0x0203_8130)?,
+        grade_on: on(0x0303_8134),
+        grade: double(0x0203_8131)?,
+        length_on: on(0x0303_8135),
+        length: double(0x0203_8132)?,
+        distance_on: on(0x0303_8136),
+        distance: double(0x0203_8137)?,
+    })
+}
+
 /// The create-points settings node, its record and the bit span of the
 /// next point number's value in the record's tail, with the value.
 fn next_number_setting(doc: &CadDocument) -> Option<(Handle, NodeTail, std::ops::Range<usize>, u32)> {
@@ -740,7 +987,7 @@ pub fn point_creation_layer(doc: &CadDocument) -> Option<String> {
 }
 
 /// `bits` ("0"/"1" text, first bit first) packed into bytes.
-fn bit_bytes(bits: &str) -> Vec<u8> {
+pub(super) fn bit_bytes(bits: &str) -> Vec<u8> {
     bits.as_bytes().chunks(8).map(|c| c.iter().enumerate().fold(0u8, |b, (i, d)| b | (u8::from(*d == b'1') << (7 - i)))).collect()
 }
 
@@ -757,6 +1004,7 @@ fn bit_long_text(v: i32) -> String {
 /// keep one (a drawing without the setting leaves it to the application).
 fn set_next_number(doc: &mut CadDocument, next: u32) -> Result<(), DxfError> {
     let Some((node, n, span, _)) = next_number_setting(doc) else { return Ok(()) };
+    #[expect(clippy::string_slice, reason = "bit strings hold only '0' and '1'")]
     let bits_text = format!("{}{}{}", &n.bits[..span.start], bit_long_text(next as i32), &n.bits[span.end..]);
     let o = object(doc, node).ok_or_else(|| invalid("settings node cannot be read"))?;
     let (dxf, owner, reactors) = (o.dxf_name.clone(), o.owner, o.reactors.clone());
@@ -835,21 +1083,76 @@ pub fn set_cogo_point(doc: &mut CadDocument, point: Handle, number: u32, positio
     put_point(doc, Some(point), number, None).map(|_| ())
 }
 
+/// Moves many points at once: as [`set_cogo_point`] for each, keeping its
+/// number and description, but the point database is read and written once.
+/// A refusal (a position that is not finite, a point moved twice or not in
+/// the database) leaves the drawing as it was.
+pub fn set_cogo_point_positions(doc: &mut CadDocument, positions: &[(Handle, Vector3)]) -> Result<(), DxfError> {
+    if positions.is_empty() {
+        return Ok(());
+    }
+    let mut given = std::collections::HashMap::with_capacity(positions.len());
+    for &(point, position) in positions {
+        if !finite(position) {
+            return Err(invalid("point position must be finite"));
+        }
+        if given.insert(point_number(doc, point)?, position).is_some() {
+            return Err(invalid("a point is moved twice"));
+        }
+    }
+    let mut points = cogo_points(doc);
+    for p in &mut points {
+        if let Some(position) = given.remove(&p.number) {
+            p.position = position;
+        }
+    }
+    if !given.is_empty() {
+        return Err(invalid("point is not in the database"));
+    }
+    let s = support(doc)?;
+    store(doc, &s, &points)
+}
+
 /// Names a point (`None` removes its name). Names are unique in the
 /// drawing, case ignored.
 pub fn set_cogo_point_name(doc: &mut CadDocument, point: Handle, name: Option<&str>) -> Result<(), DxfError> {
-    if name.is_some_and(|n| n.trim().is_empty()) {
-        return Err(invalid("a point name needs text"));
+    set_cogo_point_names(doc, &[(point, name)])
+}
+
+/// Names many points at once: as [`set_cogo_point_name`] for each, but the
+/// point database is read and written once, so a point file of thousands of
+/// named points takes one pass instead of one per point. The names are
+/// unique once all of them are given, so two points can swap theirs. A
+/// refusal (an empty name, one another point has, a point named twice or not
+/// in the database) leaves the drawing as it was.
+pub fn set_cogo_point_names(doc: &mut CadDocument, names: &[(Handle, Option<&str>)]) -> Result<(), DxfError> {
+    if names.is_empty() {
+        return Ok(());
     }
-    let number = point_number(doc, point)?;
+    let mut given = std::collections::HashMap::with_capacity(names.len());
+    let mut wanted = std::collections::HashSet::with_capacity(names.len());
+    for &(point, name) in names {
+        if name.is_some_and(|n| n.trim().is_empty()) {
+            return Err(invalid("a point name needs text"));
+        }
+        if name.is_some_and(|n| !wanted.insert(n.to_ascii_lowercase())) {
+            return Err(invalid("point name already used"));
+        }
+        if given.insert(point_number(doc, point)?, name).is_some() {
+            return Err(invalid("a point is named twice"));
+        }
+    }
     let mut points = cogo_points(doc);
-    if let Some(n) = name {
-        if points.iter().any(|p| p.number != number && p.name.as_deref().is_some_and(|o| o.eq_ignore_ascii_case(n))) {
+    for p in &mut points {
+        if let Some(name) = given.remove(&p.number) {
+            p.name = name.map(str::to_string);
+        } else if p.name.as_deref().is_some_and(|n| wanted.contains(&n.to_ascii_lowercase())) {
             return Err(invalid("point name already used"));
         }
     }
-    let p = points.iter_mut().find(|p| p.number == number).ok_or_else(|| invalid("point is not in the database"))?;
-    p.name = name.map(str::to_string);
+    if !given.is_empty() {
+        return Err(invalid("point is not in the database"));
+    }
     let s = support(doc)?;
     store(doc, &s, &points)
 }
@@ -866,6 +1169,26 @@ pub fn set_cogo_point_label_style(doc: &mut CadDocument, point: Handle, style: H
     p.label_style = style.value();
     let s = support(doc)?;
     store(doc, &s, &points)
+}
+
+/// Removes the point's own label style, the application's `LabelStyleId
+/// = ObjectId.Null` (the appcheck3 `LN_cogopoint_labeloff_1.dwg` stage,
+/// md5 `db588c8356266ed764cb80eefa22bc0f`): the point leaves the
+/// database's labelled list and reads back the point group's label
+/// style. The application's saved label-off is the `AECC_POINT_NODE`
+/// record's alone — 56 -> 51 bytes, md5 `60b9570a…` -> `c916896a…`,
+/// while the `AECC_COGO_POINT` entity record stays byte-identical and
+/// the `_All Points` group record is left as the stage has it — so this
+/// rewrites the point database record only.
+pub fn remove_cogo_point_label(doc: &mut CadDocument, point: Handle) -> Result<(), DxfError> {
+    let number = point_number(doc, point)?;
+    let mut points = cogo_points(doc);
+    let p = points.iter_mut().find(|p| p.number == number).ok_or_else(|| invalid("point is not in the database"))?;
+    p.label_style = 0;
+    let s = support(doc)?;
+    let root = root(doc).ok_or_else(|| invalid("drawing has no root tree node"))?;
+    let keys = super::user_properties::property_keys(doc, s.class_node);
+    write_database(doc, s.database, root, &points, s.class_node, &keys)
 }
 
 /// Removes a point from the drawing and from the database.
@@ -991,7 +1314,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("civil-points-{}-{n}.dwg", std::process::id()));
         DwgWriter::write_to_file(&path, doc).unwrap();
         let back = DwgReader::from_file(&path).unwrap().read().unwrap();
-        let _ = std::fs::remove_file(&path);
+        std::fs::remove_file(&path).unwrap();
         back
     }
 
@@ -1032,6 +1355,39 @@ mod tests {
     }
 
     #[test]
+    fn many_points_are_added_at_once() {
+        let mut doc = CadDocument::new();
+        doc.version = DxfVersion::AC1032;
+        add_cogo_point(&mut doc, Some(2), Vector3::new(0.0, 0.0, 0.0), None, None, None).unwrap();
+        let new = [
+            (Some(10), Vector3::new(1.0, 2.0, 3.0), Some("IPS")),
+            (Some(2), Vector3::new(4.0, 5.0, 6.0), None),
+            (Some(10), Vector3::new(7.0, 8.0, 9.0), None),
+            (None, Vector3::new(1.0, 1.0, 1.0), None),
+        ];
+        let handles = add_cogo_points(&mut doc, &new, None).unwrap();
+        assert_eq!(handles.len(), 4);
+        let back = round_trip(&doc);
+        let mut numbers: Vec<u32> = cogo_points(&back).iter().map(|p| p.number).collect();
+        numbers.sort_unstable();
+        // The used 2 and the repeated 10 take the next numbers.
+        assert_eq!(numbers, [2, 10, 11, 12, 13]);
+        let p = cogo_points(&back).into_iter().find(|p| p.number == 10).unwrap();
+        assert_eq!((p.position.z, p.description.as_deref()), (3.0, Some("IPS")));
+        assert_ne!(p.style, 0);
+    }
+
+    #[test]
+    fn creation_settings_are_written_to_a_drawing_without_points() {
+        let mut doc = CadDocument::new();
+        doc.version = DxfVersion::AC1032;
+        let mut s = point_creation_settings(&doc).unwrap_or_default();
+        s.layer = Some("0".into());
+        set_point_creation_settings(&mut doc, &s).unwrap();
+        assert_eq!(point_creation_layer(&round_trip(&doc)).as_deref(), Some("0"));
+    }
+
+    #[test]
     fn created_points_take_the_next_number_and_their_groups_styles() {
         let mut doc = CadDocument::new();
         doc.version = DxfVersion::AC1032;
@@ -1067,6 +1423,30 @@ mod tests {
     }
 
     #[test]
+    fn pinned_labels_and_label_text_overrides_survive_a_rewrite() {
+        use crate::classes::civil::LabelTextOverride;
+        let mut doc = CadDocument::new();
+        doc.version = DxfVersion::AC1032;
+        create_cogo_point(&mut doc, Vector3::new(1.0, 2.0, 3.0), Some("A"), None).unwrap();
+        create_cogo_point(&mut doc, Vector3::new(4.0, 2.0, 3.0), Some("B"), None).unwrap();
+        let mut points = cogo_points(&doc);
+        points[0].marker_flags |= 0x0800;
+        points[0].label_offsets = vec![(63, Vector3::new(6.0, 4.5, 3.0))];
+        let overrides = vec![
+            LabelTextOverride { component: 0x24BA, justification: 4, text: "OVR8".into() },
+            LabelTextOverride { component: 0x24BB, justification: 6, text: String::new() },
+        ];
+        points[1].label_text_overrides = overrides.clone();
+        store_points(&mut doc, &points).unwrap();
+        let back = cogo_points(&round_trip(&doc));
+        assert_eq!(back.len(), 2);
+        assert_eq!(back[0].marker_flags & 0x0800, 0x0800);
+        assert_eq!(back[0].label_offsets, points[0].label_offsets);
+        assert_eq!(back[1].label_text_overrides, overrides);
+        assert_eq!(back[1].description.as_deref(), Some("B"));
+    }
+
+    #[test]
     fn bit_long_text_reads_back() {
         for v in [0, 1, 255, 256, 1234, 777_777, -5] {
             let t = bit_long_text(v);
@@ -1083,7 +1463,7 @@ mod tests {
         put_object(&mut doc, "AECC_TREE_NODE", styles, root, Vec::new(), |_| {}, Body { refs: Vec::new(), strings: Vec::new() }).unwrap();
         set_root_entry(&mut doc, 31, styles).unwrap();
         let before = doc.objects.len();
-        assert!(add_cogo_point(&mut doc, None, Vector3::new(1.0, 2.0, 3.0), None, None, None).is_err());
+        add_cogo_point(&mut doc, None, Vector3::new(1.0, 2.0, 3.0), None, None, None).unwrap_err();
         assert_eq!(doc.objects.len(), before);
     }
 
@@ -1093,8 +1473,8 @@ mod tests {
         add_cogo_point(&mut doc, Some(1), Vector3::new(100.0, 200.0, 10.0), Some("TEST"), None, None).unwrap();
         add_cogo_point(&mut doc, None, Vector3::new(150.0, 250.0, 12.0), None, None, None).unwrap();
         add_cogo_point(&mut doc, Some(5), Vector3::new(200.0, 210.0, 14.0), Some("TEST"), None, None).unwrap();
-        assert!(add_cogo_point(&mut doc, Some(5), Vector3::ZERO, None, None, None).is_err());
-        assert!(add_cogo_point(&mut doc, None, Vector3::new(f64::NAN, 0.0, 0.0), None, None, None).is_err());
+        add_cogo_point(&mut doc, Some(5), Vector3::ZERO, None, None, None).unwrap_err();
+        add_cogo_point(&mut doc, None, Vector3::new(f64::NAN, 0.0, 0.0), None, None, None).unwrap_err();
         let back = round_trip(&doc);
         let points = cogo_points(&back);
         let summary: Vec<_> = points.iter().map(|p| (p.number, p.position, p.description.clone())).collect();
@@ -1130,7 +1510,7 @@ mod tests {
             add_cogo_point(&mut doc, Some(n), Vector3::new(10.0 * n as f64, 5.0, n as f64), None, None, None).unwrap();
         }
         let g = crate::classes::civil::add_point_group(&mut doc, "G", Some("even"), &[2, 4, 6, 8]).unwrap();
-        assert!(crate::classes::civil::add_point_group(&mut doc, "g", None, &[1]).is_err());
+        crate::classes::civil::add_point_group(&mut doc, "g", None, &[1]).unwrap_err();
         let back = round_trip(&doc);
         assert_eq!(object(&back, g).unwrap().point_group_numbers(), vec![2, 4, 6]);
         let group_node = root_node(&back, KEY_POINT_GROUPS).unwrap();
@@ -1169,8 +1549,8 @@ mod tests {
             ("GI", PointQuery::Elevation(Comparison::Equal, 20.0), vec![3]),
         ];
         let groups: Vec<_> = cases.iter().map(|(n, q, _)| add_point_group_query(&mut doc, n, None, q).unwrap()).collect();
-        assert!(add_point_group_query(&mut doc, "X", None, &text(&["A,B"])).is_err());
-        assert!(add_point_group_query(&mut doc, "X", None, &text(&["A#"])).is_err());
+        add_point_group_query(&mut doc, "X", None, &text(&["A,B"])).unwrap_err();
+        add_point_group_query(&mut doc, "X", None, &text(&["A#"])).unwrap_err();
         let back = round_trip(&doc);
         for (g, (_, _, want)) in groups.iter().zip(&cases) {
             assert_eq!(&object(&back, *g).unwrap().point_group_numbers(), want);
@@ -1218,8 +1598,8 @@ mod tests {
         ];
         let groups: Vec<_> = cases.iter().map(|(n, q, _)| add_point_group_query(&mut doc, n, None, q).unwrap()).collect();
         let nested = PointQuery::Excluding(None, b(PointQuery::Excluding(None, b(PointQuery::Numbers(vec![1])))));
-        assert!(add_point_group_query(&mut doc, "X", None, &nested).is_err());
-        assert!(add_point_group_query(&mut doc, "X", None, &PointQuery::ElevationRange(5.0, 1.0)).is_err());
+        add_point_group_query(&mut doc, "X", None, &nested).unwrap_err();
+        add_point_group_query(&mut doc, "X", None, &PointQuery::ElevationRange(5.0, 1.0)).unwrap_err();
         let back = round_trip(&doc);
         let names: Vec<_> = cogo_points(&back).iter().map(|p| p.name.clone()).collect();
         assert_eq!(names, [None, None, None, None, Some("N1".into()), Some("n2".into())]);
@@ -1236,4 +1616,30 @@ mod tests {
         assert_eq!(object(&back, groups[0]).unwrap().point_group_numbers(), vec![1, 2, 7]);
     }
 
+}
+
+/// The elevation limits of a command's build options (keys 0x03012B05
+/// exclude below, 0x02012B06 minimum, 0x03012B07 exclude above, 0x02012B08
+/// maximum) in the settings node named `command`, a key it lacks taken from
+/// the nodes it inherits from (its owners). No limits when no node keeps
+/// them.
+pub(super) fn command_elevation_limits(doc: &CadDocument, command: &str) -> crate::classes::civil::ElevationLimits {
+    use crate::classes::civil::alignment::KeyValue;
+    use crate::classes::civil::ElevationLimits;
+    let mut at = settings_node(doc, command).map(|n| Handle::new(n.0));
+    let (mut below, mut minimum, mut above, mut maximum) = (None, None, None, None);
+    while let Some(node) = at {
+        for k in settings_keys(doc, node).map(|(_, keys)| keys).unwrap_or_default() {
+            match (k.key, k.value) {
+                (0x0301_2B05, KeyValue::Byte(v)) => below = below.or(Some(v != 0)),
+                (0x0201_2B06, KeyValue::Double(v)) => minimum = minimum.or(Some(v)),
+                (0x0301_2B07, KeyValue::Byte(v)) => above = above.or(Some(v != 0)),
+                (0x0201_2B08, KeyValue::Double(v)) => maximum = maximum.or(Some(v)),
+                _ => {}
+            }
+        }
+        at = object(doc, node).map(|o| o.owner).filter(|o| object(doc, *o).is_some_and(|a| a.dxf_name == "AECC_SETTINGS_NODE"));
+    }
+    let flag = |on: Option<bool>, f: i32| if on == Some(true) { f } else { 0 };
+    ElevationLimits { flags: flag(below, ElevationLimits::EXCLUDE_MINIMUM) | flag(above, ElevationLimits::EXCLUDE_MAXIMUM), minimum: minimum.unwrap_or(0.0), maximum: maximum.unwrap_or(0.0) }
 }

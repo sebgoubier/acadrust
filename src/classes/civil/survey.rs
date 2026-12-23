@@ -401,6 +401,7 @@ fn elevations_2d(g: &[u8]) -> Option<(f64, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fmt::Write as _;
 
     /// A graphic-image section over the extents rectangle `(10, 20)` to
     /// `(30, 60)`, drawn at the two elevations 100 (low ring) and 200
@@ -426,7 +427,7 @@ mod tests {
         }
         // the bbox solid: low ring, high ring, four corner connectors
         let mut chain = Vec::new();
-        let mut rect_at = |chain: &mut Vec<u8>, z: f64| {
+        let rect_at = |chain: &mut Vec<u8>, z: f64| {
             let start = chain.len() as u32;
             chain.extend(12u32.to_le_bytes());
             chain.extend(6u32.to_le_bytes());
@@ -459,7 +460,7 @@ mod tests {
         g.extend(&chain);
         let len = g.len() as u32;
         g[0..4].copy_from_slice(&len.to_le_bytes());
-        let text_len = (start - 8) as u32;
+        let text_len = start - 8;
         g[8..12].copy_from_slice(&text_len.to_le_bytes());
         g
     }
@@ -689,7 +690,7 @@ mod tests {
         let count = entries.len() as u32;
         if entries.len() <= 255 {
             s.push_str("01");
-            s.push_str(&format!("{count:08b}"));
+            write!(s, "{count:08b}").unwrap();
         } else {
             s.push_str("00");
             s.push_str(&rd_bits_bits(count));

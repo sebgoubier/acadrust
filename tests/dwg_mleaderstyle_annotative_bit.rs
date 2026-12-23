@@ -22,13 +22,13 @@ const DXF: &str = concat!(
 );
 
 fn style(doc: &CadDocument, name: &str) -> MultiLeaderStyle {
-    doc.objects
+    *(doc.objects
         .values()
         .find_map(|object| match object {
             ObjectType::MultiLeaderStyle(style) if style.name == name => Some(style.clone()),
             _ => None,
         })
-        .unwrap_or_else(|| panic!("no multileader style {name:?}"))
+        .unwrap_or_else(|| panic!("no multileader style {name:?}")))
 }
 
 fn from_dwg(bytes: Vec<u8>) -> CadDocument {
@@ -67,6 +67,7 @@ fn a_dwg_style_reads_its_annotative_and_changed_bits_as_the_dxf_has_them() {
 fn a_dwg_style_keeps_both_bits_through_a_write() {
     for (is_annotative, property_changed) in [(true, false), (false, true)] {
         let mut doc = CadDocument::with_version(DxfVersion::AC1032);
+        #[expect(clippy::iter_over_hash_type, reason = "each value is changed on its own")]
         for object in doc.objects.values_mut() {
             if let ObjectType::MultiLeaderStyle(style) = object {
                 style.is_annotative = is_annotative;

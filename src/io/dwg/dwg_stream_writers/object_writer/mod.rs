@@ -59,6 +59,10 @@ pub(crate) fn paper_space_block_handle(document: &CadDocument) -> Handle {
 /// Reserve the bare paper-space name for the active record without colliding
 /// with other layouts. An anonymous name is stored bare (`*U`), as AutoCAD
 /// stores it in the BLOCK_HEADER; the BLOCK marker keeps the number.
+#[expect(
+    clippy::string_slice,
+    reason = "the cuts follow the leading `*` and ASCII letters"
+)]
 fn dwg_block_name<'a>(
     document: &'a CadDocument,
     record: &'a BlockRecord,
@@ -146,22 +150,22 @@ pub struct DwgObjectWriter<'a> {
     pub(super) raw_excluded_handles: std::sync::Arc<HashSet<u64>>,
     /// Owner handle overrides for extension dictionaries whose parent entity
     /// was re-allocated (e.g. ATTRIB children of INSERT).
-    pub(super) owner_overrides: std::collections::HashMap<Handle, Handle>,
+    pub(super) owner_overrides: HashMap<Handle, Handle>,
     /// Pre-allocated handles for table entries that have Handle::NULL in the
     /// document (e.g. user-created linetypes). Keyed by linetype name (uppercase).
     /// Populated before writing any table controls so controls and records agree.
-    #[allow(dead_code)]
-    pub(super) linetype_handles: std::collections::HashMap<String, Handle>,
+    #[expect(dead_code, reason = "never filled nor read: the pre-allocation it describes is not written yet")]
+    pub(super) linetype_handles: HashMap<String, Handle>,
     /// Layer handle written for each entity layer name, as spelled on the
     /// entity; filled by `entity_layer_handle` on first use.
     pub(super) entity_layer_handles: foldhash::HashMap<String, Handle>,
     /// Cached fallback for owners without a direct extension-dictionary handle.
-    pub(super) xdic_owner_index: std::sync::Arc<std::collections::HashMap<Handle, Handle>>,
-    pub(super) block_users: std::sync::Arc<std::collections::HashMap<Handle, Vec<Handle>>>,
+    pub(super) xdic_owner_index: std::sync::Arc<HashMap<Handle, Handle>>,
+    pub(super) block_users: std::sync::Arc<HashMap<Handle, Vec<Handle>>>,
     /// Entity mode by owner block record handle (see `get_entity_mode`), built once: looking
     /// the owner up among the block records for every entity made writing a drawing with many
     /// blocks quadratic.
-    pub(super) entity_modes: std::sync::Arc<std::collections::HashMap<Handle, u8>>,
+    pub(super) entity_modes: std::sync::Arc<HashMap<Handle, u8>>,
     /// Every handle that will exist in the written file (entities incl. their
     /// attributes, objects, table records, tables). Reactors pointing anywhere
     /// else are dropped on write — a deleted DIMENSION otherwise stays listed in
@@ -202,7 +206,7 @@ impl<'a> DwgObjectWriter<'a> {
                 max_h = h;
             }
         }
-        for (handle, object) in &document.objects {
+        for (handle, object) in crate::document::in_key_order(&document.objects) {
             if let ObjectType::ClassObject(ClassObject {
                 data: ClassObjectData::DataTable(table),
                 ..
@@ -305,8 +309,8 @@ impl<'a> DwgObjectWriter<'a> {
             class_instance_counts: HashMap::new(),
             pending_type_code: None,
             class_counts_complete: true,
-            owner_overrides: std::collections::HashMap::new(),
-            linetype_handles: std::collections::HashMap::new(),
+            owner_overrides: HashMap::new(),
+            linetype_handles: HashMap::new(),
             entity_layer_handles: foldhash::HashMap::default(),
             xdic_owner_index: std::sync::Arc::new(Self::build_xdic_owner_index(document)),
             block_users: std::sync::Arc::new(Self::build_block_users(document)),
@@ -318,9 +322,9 @@ impl<'a> DwgObjectWriter<'a> {
         })
     }
 
-    fn build_block_users(document: &CadDocument) -> std::collections::HashMap<Handle, Vec<Handle>> {
-        let mut users: std::collections::HashMap<Handle, Vec<Handle>> =
-            std::collections::HashMap::new();
+    fn build_block_users(document: &CadDocument) -> HashMap<Handle, Vec<Handle>> {
+        let mut users: HashMap<Handle, Vec<Handle>> =
+            HashMap::new();
         for entity in document.entities() {
             let record = match entity {
                 EntityType::Insert(insert) => document
@@ -342,6 +346,7 @@ impl<'a> DwgObjectWriter<'a> {
                     .push(entity.common().handle);
             }
         }
+        #[expect(clippy::iter_over_hash_type, reason = "each value is changed on its own")]
         for list in users.values_mut() {
             list.sort();
         }
@@ -349,11 +354,14 @@ impl<'a> DwgObjectWriter<'a> {
     }
 
     fn block_insert_handles(&self, record: &BlockRecord) -> Vec<Handle> {
+        // The insert list holds INSERT entities, and also block records when
+        // one xref is nested in another. Keeping only entities dropped the
+        // nested xref references, and AutoCAD then purges those xrefs.
         let mut out: Vec<Handle> = record
             .insert_handles
             .iter()
             .copied()
-            .filter(|h| self.document.get_entity(*h).is_some())
+            .filter(|h| self.live_handles.contains(&h.value()))
             .collect();
         for h in self.block_users.get(&record.handle).into_iter().flatten() {
             if !out.contains(h) {
@@ -372,9 +380,14 @@ impl<'a> DwgObjectWriter<'a> {
                 for a in &i.attributes { s.insert(a.common.handle.value()); }
                 if let Some(h) = i.seqend_handle { s.insert(h.value()); }
             }
+            if let EntityType::Polyline2D(p) = e {
+                s.extend(p.vertices.iter().map(|v| v.handle.value()));
+                if let Some(h) = p.seqend_handle { s.insert(h.value()); }
+            }
         }
+        #[expect(clippy::iter_over_hash_type, reason = "fills a set")]
         for (h, object) in &document.objects {
-            if !document.is_orphan_dimension_association(object) {
+            if !document.is_unwritten_object(object) {
                 s.insert(h.value());
             }
         }
@@ -394,8 +407,8 @@ impl<'a> DwgObjectWriter<'a> {
     /// `CadDocument::extension_dictionary_handle`: only dictionaries with a non-null
     /// handle count, and a dictionary owned by another dictionary is *not* treated as
     /// that dictionary's extension dictionary (ordinary child dictionaries live there).
-    fn build_xdic_owner_index(document: &CadDocument) -> std::collections::HashMap<Handle, Handle> {
-        let mut index = std::collections::HashMap::new();
+    fn build_xdic_owner_index(document: &CadDocument) -> HashMap<Handle, Handle> {
+        let mut index = HashMap::new();
         // Several dictionaries can share one non-dictionary owner, and
         // `or_insert` keeps the first one seen. `objects` is a hash map, so
         // "first" would be a different dictionary on every write and the
@@ -404,7 +417,7 @@ impl<'a> DwgObjectWriter<'a> {
         let mut handles: Vec<Handle> = document.objects.keys().copied().collect();
         handles.sort_by_key(|handle| handle.value());
         for handle in handles {
-            if let Some(crate::objects::ObjectType::Dictionary(dictionary)) =
+            if let Some(ObjectType::Dictionary(dictionary)) =
                 document.objects.get(&handle)
             {
                 if handle.is_null() || dictionary.owner.is_null() {
@@ -412,7 +425,7 @@ impl<'a> DwgObjectWriter<'a> {
                 }
                 if matches!(
                     document.objects.get(&dictionary.owner),
-                    Some(crate::objects::ObjectType::Dictionary(_))
+                    Some(ObjectType::Dictionary(_))
                 ) {
                     continue;
                 }
@@ -424,7 +437,6 @@ impl<'a> DwgObjectWriter<'a> {
 
     /// Resolve an extension dictionary without scanning every object per call.
     pub(super) fn extension_dictionary_handle(&self, owner: Handle) -> Option<Handle> {
-        use crate::objects::ObjectType;
         let document = self.document;
         if let Some(entity) = document.get_entity(owner) {
             if let Some(handle) = entity.common().xdictionary_handle {
@@ -591,6 +603,7 @@ impl<'a> DwgObjectWriter<'a> {
 
         // ── Block entities ──────────────────────────────────────
         self.write_block_entities();
+        self.write_retained_orphans();
 
         // ── Drain object queue ──────────────────────────────────
         self.write_objects();
@@ -623,8 +636,9 @@ impl<'a> DwgObjectWriter<'a> {
         let mut best_handle = Handle::NULL;
         let mut best_entry_count = 0usize;
 
+        #[expect(clippy::iter_over_hash_type, reason = "a tie goes to the highest handle")]
         for (handle, obj) in &self.document.objects {
-            if let crate::objects::ObjectType::Dictionary(dict) = obj {
+            if let ObjectType::Dictionary(dict) = obj {
                 if dict.owner.is_null() {
                     if dict.entries.len() > best_entry_count
                         || (dict.entries.len() == best_entry_count
@@ -1054,6 +1068,9 @@ impl<'a> DwgObjectWriter<'a> {
                         self.version.r2007_plus(),
                         style.true_type_font.trim(),
                         style.true_type_font_flags,
+                        crate::io::dxf::code_page::dwg_code_page_index(
+                            &self.document.header.code_page,
+                        ),
                     ),
                 ));
             }
@@ -2015,7 +2032,6 @@ impl<'a> DwgObjectWriter<'a> {
                 // Preserve the original order when it still matches the live set.
                 match self.document.block_entity_handles.get(&br.handle) {
                     Some(orig) => {
-                        use std::collections::HashSet;
                         let valid: HashSet<u64> = live_handles.iter().map(|h| h.value()).collect();
                         let filtered: Vec<Handle> = orig
                             .iter()
@@ -2103,12 +2119,8 @@ impl<'a> DwgObjectWriter<'a> {
                     if let Some(&idx) = self.document.entity_index.get(eh) {
                         let entity = &self.document.entities[idx];
                         // Set prev/next for entity linking (pre-R2004)
-                        self.prev_handle = if i > 0 { Some(handles[i - 1]) } else { None };
-                        self.next_handle = if i + 1 < len {
-                            Some(handles[i + 1])
-                        } else {
-                            None
-                        };
+                        self.prev_handle = (i > 0).then(|| handles[i - 1]);
+                        self.next_handle = (i + 1 < len).then(|| handles[i + 1]);
 
                         self.write_listed_entity(entity, br.handle);
                     }
@@ -2140,6 +2152,47 @@ impl<'a> DwgObjectWriter<'a> {
         // The verbatim record still holds the old owner.
         common.raw_record = None;
         self.write_entity(&entity);
+    }
+
+    /// Write back the entities the reader kept with a dangling owner (#133):
+    /// records whose owner handle names no block record, entity or object,
+    /// such as the picture of an erased anonymous dimension block. No block
+    /// lists them, so `write_block_entities` never reaches them; they are
+    /// written here unchanged, still naming their original owner, so a
+    /// round-trip keeps them without making them members of a drawable block.
+    fn write_retained_orphans(&mut self) {
+        let records: foldhash::HashSet<Handle> = self
+            .document
+            .block_records
+            .iter()
+            .map(|record| record.handle)
+            .collect();
+        let written: foldhash::HashSet<u64> =
+            self.handle_map.iter().map(|(handle, _)| *handle).collect();
+        let orphans: Vec<usize> = self
+            .document
+            .entities
+            .iter()
+            .enumerate()
+            .filter(|(_, entity)| {
+                let common = entity.common();
+                let owner = common.owner_handle;
+                !matches!(
+                    entity.as_ref(),
+                    EntityType::AttributeEntity(_) | EntityType::Block(_) | EntityType::BlockEnd(_)
+                ) && !owner.is_null()
+                    && !records.contains(&owner)
+                    && !self.document.entity_index.contains_key(&owner)
+                    && !self.document.objects.contains_key(&owner)
+                    && !written.contains(&common.handle.value())
+            })
+            .map(|(index, _)| index)
+            .collect();
+        self.prev_handle = None;
+        self.next_handle = None;
+        for index in orphans {
+            self.write_entity(&self.document.entities[index]);
+        }
     }
 
     fn parallel_entity_safe(entity: &EntityType) -> bool {
@@ -2188,13 +2241,13 @@ impl<'a> DwgObjectWriter<'a> {
             pending_type_code: None,
             class_counts_complete: true,
             registered_handles: HashSet::with_capacity(handles.len()),
-            raw_excluded_handles: self.raw_excluded_handles.clone(),
-            xdic_owner_index: self.xdic_owner_index.clone(),
-            block_users: self.block_users.clone(),
-            entity_modes: self.entity_modes.clone(),
-            live_handles: self.live_handles.clone(),
-            owner_overrides: std::collections::HashMap::new(),
-            linetype_handles: std::collections::HashMap::new(),
+            raw_excluded_handles: std::sync::Arc::clone(&self.raw_excluded_handles),
+            xdic_owner_index: std::sync::Arc::clone(&self.xdic_owner_index),
+            block_users: std::sync::Arc::clone(&self.block_users),
+            entity_modes: std::sync::Arc::clone(&self.entity_modes),
+            live_handles: std::sync::Arc::clone(&self.live_handles),
+            owner_overrides: HashMap::new(),
+            linetype_handles: HashMap::new(),
             entity_layer_handles: foldhash::HashMap::default(),
         };
         for handle in handles {
@@ -2230,6 +2283,7 @@ impl<'a> DwgObjectWriter<'a> {
         );
         self.object_queue.extend(batch.object_queue);
         self.registered_handles.extend(batch.registered_handles);
+        #[expect(clippy::iter_over_hash_type, reason = "each class has its own sum")]
         for (class_number, count) in batch.class_instance_counts {
             *self.class_instance_counts.entry(class_number).or_default() += count;
         }
@@ -2284,7 +2338,7 @@ impl<'a> DwgObjectWriter<'a> {
             || record.is_paper_space()
             || matches!(
                 self.document.objects.get(&record.layout),
-                Some(crate::objects::ObjectType::Layout(_))
+                Some(ObjectType::Layout(_))
             );
         let has_attributes = !is_layout
             && record.entity_handles.iter().any(|handle| {
@@ -2631,11 +2685,13 @@ impl<'a> DwgObjectWriter<'a> {
 
         // Child records are folded into their parent on read. Selecting any
         // member must run the parent writer and replace the whole child set.
+        #[expect(clippy::iter_over_hash_type, reason = "an owner is never a child, so this only fills a set")]
         for (&child, &owner) in &self.document.raw_record_owners {
             if excluded_handles.contains(&child) {
                 excluded_handles.insert(owner);
             }
         }
+        #[expect(clippy::iter_over_hash_type, reason = "an owner is never a child, so this only fills a set")]
         for (&child, &owner) in &self.document.raw_record_owners {
             if excluded_handles.contains(&owner) {
                 excluded_handles.insert(child);
@@ -2660,7 +2716,7 @@ impl<'a> DwgObjectWriter<'a> {
             }
             registered += 1;
         }
-        eprintln!(
+        diagnostic!(
             "[acadrust raw-all] registered={registered} excluded={excluded} version-skipped={skipped} exclude={exclude:?}"
         );
     }
@@ -2693,7 +2749,7 @@ impl<'a> DwgObjectWriter<'a> {
             self.visited_objects.insert(Handle::from(handle_val));
         }
 
-        let mut remaining: Vec<(Handle, crate::objects::ObjectType)> = self
+        let mut remaining: Vec<(Handle, ObjectType)> = self
             .document
             .objects
             .iter()
@@ -2739,13 +2795,13 @@ impl<'a> DwgObjectWriter<'a> {
 mod tests {
     use super::*;
     use crate::entities::Line;
-    use crate::objects::{Dictionary, ObjectType};
+    use crate::objects::Dictionary;
 
     #[test]
     fn object_writer_creates_for_default_document() {
         let doc = CadDocument::new();
         let writer = DwgObjectWriter::new(&doc);
-        assert!(writer.is_ok());
+        writer.unwrap();
     }
 
     #[test]
@@ -2884,7 +2940,6 @@ mod registered_class_proxy_tests {
     use crate::entities::{ExtendedEntity, ExtendedEntityData, RegisteredClassEntityData};
     use crate::io::dwg::dwg_stream_readers::object_reader::DwgObjectReader;
     use crate::objects::{RegisteredClassObject, SemanticProperty, SemanticPropertyValue};
-    use std::collections::HashMap;
 
     const ENTITY_CLASS: (&str, &str) = ("SPDSNOTE", "mcsDbObjectNote");
     const OBJECT_CLASS: (&str, &str) = ("SPDSDATACONTAINER", "mcsDbDataContainer");
@@ -2919,14 +2974,14 @@ mod registered_class_proxy_tests {
             .unwrap();
         doc.objects.insert(
             OBJECT,
-            ObjectType::RegisteredClass(RegisteredClassObject {
+            ObjectType::RegisteredClass(Box::new(RegisteredClassObject {
                 handle: OBJECT,
                 owner: doc.header.named_objects_dict_handle,
                 dxf_name: OBJECT_CLASS.0.to_string(),
                 cpp_class_name: OBJECT_CLASS.1.to_string(),
                 properties: properties(),
                 ..Default::default()
-            }),
+            })),
         );
         (doc, entity)
     }

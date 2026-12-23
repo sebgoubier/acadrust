@@ -57,7 +57,7 @@ pub(crate) fn decode_proxy_dxf_data(
                 GroupCodeValueType::BinaryData => {
                     let length = read_bit_long(&mut main)?;
                     let length = usize::try_from(length)
-                        .map_err(|_| format!("negative binary group length at {code}"))?;
+                        .map_err(|_out_of_range| format!("negative binary group length at {code}"))?;
                     uppercase_hex(&read_exact(&mut main, length)?)
                 }
                 GroupCodeValueType::Handle => {
@@ -130,6 +130,7 @@ fn read_bit_long(reader: &mut DwgBitReader) -> DecodeResult<i32> {
             1 => Ok(i32::from(read_exact(next, 1)?[0])),
             2 => Ok(0),
             3 => Err("reserved BL prefix in DXF filer".into()),
+            #[expect(clippy::unreachable, reason = "two bits read as 0 to 3")]
             _ => unreachable!(),
         }
     })
@@ -166,6 +167,7 @@ fn read_bit_double(reader: &mut DwgBitReader) -> DecodeResult<f64> {
             1 => Ok(1.0),
             2 => Ok(0.0),
             3 => Err("reserved BD prefix in DXF filer".into()),
+            #[expect(clippy::unreachable, reason = "two bits read as 0 to 3")]
             _ => unreachable!(),
         }
     })
@@ -236,7 +238,7 @@ fn uppercase_hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use crate::io::dwg::dwg_stream_writers::bit_writer::DwgBitWriter;
-    use crate::objects::{ProxyObjectReference, ProxyReferenceKind};
+    use crate::objects::ProxyReferenceKind;
     use crate::types::Handle;
 
     fn payload(
@@ -321,7 +323,7 @@ mod tests {
             writer.write_bit_short(40);
             writer.write_2bits(0);
         });
-        assert!(decode_proxy_dxf_data(&main, &ProxyPayload::default(), &[]).is_err());
+        decode_proxy_dxf_data(&main, &ProxyPayload::default(), &[]).unwrap_err();
     }
 
     #[test]
@@ -331,14 +333,14 @@ mod tests {
             writer.write_bit_short(0);
             writer.write_byte(0);
         });
-        assert!(decode_proxy_dxf_data(&trailing, &ProxyPayload::default(), &[]).is_err());
+        decode_proxy_dxf_data(&trailing, &ProxyPayload::default(), &[]).unwrap_err();
 
         let padding = main_payload(|writer| {
             header(writer);
             writer.write_bit_short(0);
             writer.write_bit(true);
         });
-        assert!(decode_proxy_dxf_data(&padding, &ProxyPayload::default(), &[]).is_err());
+        decode_proxy_dxf_data(&padding, &ProxyPayload::default(), &[]).unwrap_err();
 
         let unused = main_payload(|writer| {
             header(writer);
@@ -348,6 +350,6 @@ mod tests {
             handle: Handle::from(0x9FCBA),
             kind: ProxyReferenceKind::SoftPointer,
         }];
-        assert!(decode_proxy_dxf_data(&unused, &ProxyPayload::default(), &references).is_err());
+        decode_proxy_dxf_data(&unused, &ProxyPayload::default(), &references).unwrap_err();
     }
 }

@@ -7,6 +7,10 @@ use crate::types::{Handle, Vector2, Vector3};
 
 use super::{parse_dxf_handle, SectionReader};
 
+/// The subclass of an action body that holds its action's parameters and
+/// values (the annotation action body's layout before R2013).
+const PARAM_BASED_BODY: &str = "AcDbAssocParamBasedActionBody";
+
 #[derive(Default)]
 struct AssocDxfRecord {
     handle: Handle,
@@ -164,6 +168,12 @@ impl<'a> AssocCursor<'a> {
 
     fn peek_code(&self) -> Option<i32> {
         self.entries.get(self.position).map(|entry| entry.0)
+    }
+
+    /// Groups left to read. An item takes at least one, so a count read
+    /// from the file is capped by this before allocating for it.
+    fn remaining(&self) -> usize {
+        self.entries.len().saturating_sub(self.position)
     }
 
     fn consecutive_handles(&mut self, code: i32) -> Vec<Handle> {
@@ -466,11 +476,8 @@ fn read_constraint_data(
         "ACCONSTRAINEDIMPLICITPOINT" => {
             let geometry_dependency = cursor.handle(330);
             let geometry_node_id = cursor.i32(90);
-            let point = if !geometry_dependency.is_null() && cursor.peek_code() == Some(10) {
-                Some(cursor.point3(10))
-            } else {
-                None
-            };
+            let point = (!geometry_dependency.is_null() && cursor.peek_code() == Some(10))
+                .then(|| cursor.point3(10));
             AssocConstraintNodeData::ImplicitPoint {
                 geometry_dependency,
                 geometry_node_id,
@@ -483,11 +490,8 @@ fn read_constraint_data(
         "ACCONSTRAINEDPOINT" => {
             let geometry_dependency = cursor.handle(330);
             let geometry_node_id = cursor.i32(90);
-            let point = if !geometry_dependency.is_null() && cursor.peek_code() == Some(10) {
-                Some(cursor.point3(10))
-            } else {
-                None
-            };
+            let point = (!geometry_dependency.is_null() && cursor.peek_code() == Some(10))
+                .then(|| cursor.point3(10));
             AssocConstraintNodeData::Point {
                 geometry_dependency,
                 geometry_node_id,
@@ -811,7 +815,7 @@ fn read_action_param(record: &AssocDxfRecord) -> AssocActionParam {
 }
 
 fn read_parameter_body(record: &AssocDxfRecord) -> AssocParamBasedActionBody {
-    let mut cursor = AssocCursor::new(record, "AcDbAssocParamBasedActionBody");
+    let mut cursor = AssocCursor::new(record, PARAM_BASED_BODY);
     let version = cursor.i32(90);
     let minor = cursor.i32(90);
     let count = cursor.i32(90).max(0).min(100_000);
@@ -841,6 +845,28 @@ fn read_parameter_body(record: &AssocDxfRecord) -> AssocParamBasedActionBody {
     }
 }
 
+/// An annotation action body's base: the action body version, then the
+/// parameter-based body (the layout before R2013) or the annotation's
+/// version and dependency (from R2013).
+fn read_annotation_base(record: &AssocDxfRecord) -> AssocAnnotationBase {
+    let action_body = AssocActionBody {
+        version: record.i32("AcDbAssocActionBody", 90, 0),
+    };
+    if record.sections.contains_key(PARAM_BASED_BODY) {
+        return AssocAnnotationBase {
+            action_body,
+            parameter_body: read_parameter_body(record),
+            ..AssocAnnotationBase::default()
+        };
+    }
+    AssocAnnotationBase {
+        action_body,
+        version: record.i16("AcDbAssocActionBody", 90, 1),
+        dependency: record.handle("AcDbAssocActionBody", 330, 0),
+        parameter_body: AssocParamBasedActionBody::default(),
+    }
+}
+
 fn read_compound(record: &AssocDxfRecord) -> AssocCompoundActionParam {
     let mut cursor = AssocCursor::new(record, "AcDbAssocCompoundActionParam");
     let class_version = cursor.i16(90);
@@ -850,7 +876,7 @@ fn read_compound(record: &AssocDxfRecord) -> AssocCompoundActionParam {
     for _ in 0..count {
         parameters.push(cursor.handle(360));
     }
-    let child_parameter = if cursor.position < cursor.entries.len() {
+    let child_parameter = (cursor.position < cursor.entries.len()).then(|| {
         let child_status = cursor.i16(90);
         let id = cursor.i32(90);
         let parameter = cursor.handle(330);
@@ -859,17 +885,15 @@ fn read_compound(record: &AssocDxfRecord) -> AssocCompoundActionParam {
         } else {
             (Handle::NULL, 0, Handle::NULL)
         };
-        Some(AssocChildParameter {
+        AssocChildParameter {
             status: child_status,
             id,
             parameter,
             secondary_parameter,
             marker,
             tertiary_parameter,
-        })
-    } else {
-        None
-    };
+        }
+    });
     AssocCompoundActionParam {
         action_param: read_action_param(record),
         class_version,
@@ -1006,24 +1030,19 @@ fn read_array_item(cursor: &mut AssocCursor<'_>) -> AssocArrayItem {
                 *value = cursor.f64(40);
             }
         }
-        let relative_transform = if flags & 2 != 0 {
+        let relative_transform = (flags & 2 != 0).then(|| {
             let mut matrix = [0.0; 16];
             for value in &mut matrix {
                 *value = cursor.f64(40);
             }
-            Some(matrix)
-        } else {
-            None
-        };
+            matrix
+        });
         let consecutive_handles = cursor.entries[cursor.position..]
             .iter()
             .take_while(|entry| entry.0 == 330)
             .count();
-        let first_handle = if consecutive_handles > usize::from(flags & 0x10 != 0) {
-            Some(cursor.handle(330))
-        } else {
-            None
-        };
+        let first_handle =
+            (consecutive_handles > usize::from(flags & 0x10 != 0)).then(|| cursor.handle(330));
         let second_handle = (flags & 0x10 != 0).then(|| cursor.handle(330));
         AssocArrayItem {
             class_version,
@@ -1136,7 +1155,7 @@ fn read_static_pers_subent_manager_dxf(record: &AssocDxfRecord) -> PersSubentMan
     }
 }
 
-impl<'a> SectionReader<'a> {
+impl SectionReader<'_> {
     pub(super) fn read_associative_object_dxf(
         &mut self,
         dxf_name: &str,
@@ -1181,12 +1200,12 @@ impl<'a> SectionReader<'a> {
             "ASSOCDEPENDENCY" => AssociativeData::Dependency(read_dependency(&record)),
             "ASSOCVALUEDEPENDENCY" => {
                 let mut cursor = AssocCursor::new(&record, "AcDbAssocValueDependency");
-                AssociativeData::ValueDependency(AssocValueDependency {
+                AssociativeData::ValueDependency(Box::new(AssocValueDependency {
                     dependency: read_dependency(&record),
                     class_version: cursor.i32(90),
                     name: cursor.text(1),
                     value: read_eval(&mut cursor, None),
-                })
+                }))
             }
             "ASSOCGEOMDEPENDENCY" => {
                 // 90 version, 290 enabled, then the subentity id: 1 class
@@ -1216,7 +1235,7 @@ impl<'a> SectionReader<'a> {
                     .iter()
                     .find(|(code, _)| *code == 290)
                     .is_some_and(|(_, value)| value.trim() != "0");
-                AssociativeData::GeomDependency(AssocGeomDependency {
+                AssociativeData::GeomDependency(Box::new(AssocGeomDependency {
                     dependency: read_dependency(&record),
                     class_version: record.i16("AcDbAssocGeomDependency", 90, 0),
                     enabled: record.bool("AcDbAssocGeomDependency", 290, 0),
@@ -1228,7 +1247,7 @@ impl<'a> SectionReader<'a> {
                         values,
                         leading_flag: false,
                     },
-                })
+                }))
             }
             "ASSOCACTION" => AssociativeData::Action(read_action(&record)),
             "ASSOCNETWORK" => {
@@ -1258,19 +1277,19 @@ impl<'a> SectionReader<'a> {
                 for _ in 0..count {
                     owned_actions.push(cursor.handle(330));
                 }
-                AssociativeData::Network(AssocNetwork {
+                AssociativeData::Network(Box::new(AssocNetwork {
                     action: read_action(&record),
                     network_version,
                     network_action_index,
                     actions,
                     owned_actions,
-                })
+                }))
             }
             name if surface_kind(name).is_some() => AssociativeData::SurfaceActionBody(
-                read_surface(&record, surface_kind(name).unwrap()),
+                Box::new(read_surface(&record, surface_kind(name).unwrap())),
             ),
             "ASSOCRESTOREENTITYSTATEACTIONBODY" => {
-                AssociativeData::AnnotationActionBody(AssocAnnotationActionBody {
+                AssociativeData::AnnotationActionBody(Box::new(AssocAnnotationActionBody {
                     kind: AssocAnnotationKind::RestoreEntityState,
                     action_body: AssocActionBody {
                         version: record.i32("AcDbAssocActionBody", 90, 0),
@@ -1278,7 +1297,7 @@ impl<'a> SectionReader<'a> {
                     class_version: record.i32("AcDbAssocRestoreEntityStateActionBody", 90, 0),
                     entity: record.handle("AcDbAssocRestoreEntityStateActionBody", 330, 0),
                     ..AssocAnnotationActionBody::default()
-                })
+                }))
             }
             "ASSOCMLEADERACTIONBODY" => {
                 let count = record
@@ -1300,20 +1319,13 @@ impl<'a> SectionReader<'a> {
                             .unwrap_or(Handle::NULL),
                     });
                 }
-                AssociativeData::AnnotationActionBody(AssocAnnotationActionBody {
+                AssociativeData::AnnotationActionBody(Box::new(AssocAnnotationActionBody {
                     kind: AssocAnnotationKind::MLeader,
-                    annotation: AssocAnnotationBase {
-                        action_body: AssocActionBody {
-                            version: record.i32("AcDbAssocActionBody", 90, 0),
-                        },
-                        version: record.i16("AcDbAssocActionBody", 90, 1),
-                        dependency: record.handle("AcDbAssocActionBody", 330, 0),
-                        parameter_body: AssocParamBasedActionBody::default(),
-                    },
+                    annotation: read_annotation_base(&record),
                     class_version: record.i32("AcDbAssocMLeaderActionBody", 90, 0),
                     actions,
                     ..AssocAnnotationActionBody::default()
-                })
+                }))
             }
             "ASSOCALIGNEDDIMACTIONBODY"
             | "ASSOC3POINTANGULARDIMACTIONBODY"
@@ -1337,22 +1349,15 @@ impl<'a> SectionReader<'a> {
                         "AssocRotatedDimActionBody",
                     ),
                 };
-                AssociativeData::AnnotationActionBody(AssocAnnotationActionBody {
+                AssociativeData::AnnotationActionBody(Box::new(AssocAnnotationActionBody {
                     kind,
-                    annotation: AssocAnnotationBase {
-                        action_body: AssocActionBody {
-                            version: record.i32("AcDbAssocActionBody", 90, 0),
-                        },
-                        version: record.i16("AcDbAssocActionBody", 90, 1),
-                        dependency: record.handle("AcDbAssocActionBody", 330, 0),
-                        parameter_body: AssocParamBasedActionBody::default(),
-                    },
+                    annotation: read_annotation_base(&record),
                     class_version: record.i32(section, 90, 0),
                     read_node: record.handle(section, 330, 0),
                     dimension_node: record.handle(section, 330, 1),
                     dependency: record.handle(section, 330, 2),
                     ..AssocAnnotationActionBody::default()
-                })
+                }))
             }
             "ASSOCPERSSUBENTMANAGER" => {
                 let values = record.values("AcDbAssocPersSubentManager", 90);
@@ -1502,7 +1507,7 @@ impl<'a> SectionReader<'a> {
                         }
                     }
                 }
-                AssociativeData::ConstraintGroup(Assoc2dConstraintGroup {
+                AssociativeData::ConstraintGroup(Box::new(Assoc2dConstraintGroup {
                     action: read_action(&record),
                     version,
                     flag,
@@ -1511,7 +1516,7 @@ impl<'a> SectionReader<'a> {
                     actions,
                     next_node_id,
                     nodes,
-                })
+                }))
             }
             "ASSOCVARIABLE" => {
                 let mut cursor = AssocCursor::new(&record, "AcDbAssocVariable");
@@ -1535,14 +1540,18 @@ impl<'a> SectionReader<'a> {
                     String::new()
                 };
                 let flag = cursor.bool(290);
-                let count = cursor.i32(90).max(0);
+                // Each dependency is a 360 and a 90 group, so the groups
+                // left bound how many can follow.
+                let count = (cursor.i32(90).max(0) as usize)
+                    .min(cursor.remaining() / 2)
+                    .min(100_000);
                 let dependencies = (0..count)
                     .map(|_| AssocVariableDependency {
                         dependency: cursor.handle(360),
                         flags: cursor.i32(90),
                     })
                     .collect();
-                AssociativeData::Variable(AssocVariable {
+                AssociativeData::Variable(Box::new(AssocVariable {
                     action,
                     class_version,
                     name,
@@ -1554,7 +1563,7 @@ impl<'a> SectionReader<'a> {
                     cached_value,
                     flag,
                     dependencies,
-                })
+                }))
             }
             "ASSOCACTIONPARAM" => AssociativeData::ActionParam(read_action_param(&record)),
             "ASSOCCOMPOUNDACTIONPARAM" => {
@@ -1618,7 +1627,7 @@ impl<'a> SectionReader<'a> {
                         } else {
                             sat
                         };
-                        AssociativeData::AsmBodyActionParam(AssocAsmBodyActionParam {
+                        AssociativeData::AsmBodyActionParam(Box::new(AssocAsmBodyActionParam {
                             single_dependency: single,
                             acis_data: AcisData {
                                 version: AcisVersion::Version1,
@@ -1626,7 +1635,7 @@ impl<'a> SectionReader<'a> {
                                 ..AcisData::new()
                             },
                             ..AssocAsmBodyActionParam::default()
-                        })
+                        }))
                     }
                     _ => AssociativeData::ObjectActionParam(single),
                 }
@@ -1702,13 +1711,13 @@ impl<'a> SectionReader<'a> {
                     for _ in 0..count {
                         item_locations.push([cursor.i32(90), cursor.i32(90), cursor.i32(90)]);
                     }
-                    AssociativeData::ArrayModifyActionBody(AssocArrayModifyActionBody {
+                    AssociativeData::ArrayModifyActionBody(Box::new(AssocArrayModifyActionBody {
                         body,
                         status,
                         item_locations,
-                    })
+                    }))
                 } else {
-                    AssociativeData::ArrayActionBody(body)
+                    AssociativeData::ArrayActionBody(Box::new(body))
                 }
             }
             "ACDBCENTERMARKACTIONBODY" | "ACDBCENTERLINEACTIONBODY" => {
@@ -1782,11 +1791,11 @@ impl<'a> SectionReader<'a> {
                         parameter: cursor.handle(330),
                     });
                 }
-                AssociativeData::ViewRepHatchManager(AssocViewRepHatchManager {
+                AssociativeData::ViewRepHatchManager(Box::new(AssocViewRepHatchManager {
                     compound: read_compound(&record),
                     class_version,
                     items,
-                })
+                }))
             }
             "ASSOCVIEWREPHATCHACTIONPARAM" => {
                 let section = "AcDbAssocViewRepHatchActionParam";

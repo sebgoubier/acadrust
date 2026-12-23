@@ -268,13 +268,17 @@ struct CompoundDecoder<'a> {
     mini_fat: Vec<u32>,
     mini_stream: Vec<u8>,
     directory: Vec<DirectoryEntry>,
+    /// Stream bytes still to hand out. The streams of a sound file cannot
+    /// add up to more than the file, so entries sharing one sector chain
+    /// cannot ask for more than the blob's length between them (#1047).
+    budget: std::cell::Cell<usize>,
 }
 
 impl CompoundFile {
     fn decode(data: &[u8]) -> Option<(Self, usize)> {
         let decoder = CompoundDecoder::new(data)?;
         let root_index = decoder.directory.iter().position(|entry| entry.kind == 5)?;
-        let root = decoder.storage(root_index, true, &mut std::collections::HashSet::new())?;
+        let root = decoder.storage(root_index, true, 0, &mut std::collections::HashSet::new())?;
         let sector_count = decoder
             .fat
             .iter()
@@ -327,9 +331,14 @@ impl<'a> CompoundDecoder<'a> {
             .collect();
         let mut difat_sector = read_u32(data, 68)?;
         let difat_count = read_u32(data, 72)? as usize;
-        for _ in 0..difat_count.min(data.len() / sector_size) {
+        let sector_count = data.len() / sector_size;
+        let mut difat_seen = std::collections::HashSet::new();
+        for _ in 0..difat_count.min(sector_count) {
             if difat_sector >= DIFAT_SECTOR {
                 break;
+            }
+            if !difat_seen.insert(difat_sector) {
+                return None; // DIFAT loop
             }
             let bytes = sector(difat_sector)?;
             let entries = sector_size / 4;
@@ -343,7 +352,11 @@ impl<'a> CompoundDecoder<'a> {
         }
         let fat_sector_count = read_u32(data, 44)? as usize;
         let mut fat = Vec::new();
-        for sector_index in difat.into_iter().take(fat_sector_count) {
+        let mut fat_seen = std::collections::HashSet::new();
+        for sector_index in difat.into_iter().take(fat_sector_count.min(sector_count)) {
+            if !fat_seen.insert(sector_index) {
+                return None; // a FAT sector listed twice
+            }
             let bytes = sector(sector_index)?;
             fat.extend(bytes.chunks_exact(4).filter_map(|chunk| read_u32(chunk, 0)));
         }
@@ -410,6 +423,7 @@ impl<'a> CompoundDecoder<'a> {
             mini_fat,
             mini_stream,
             directory,
+            budget: std::cell::Cell::new(data.len()),
         })
     }
 
@@ -417,25 +431,38 @@ impl<'a> CompoundDecoder<'a> {
         &self,
         index: usize,
         root: bool,
+        depth: usize,
         visited: &mut std::collections::HashSet<usize>,
     ) -> Option<CompoundStorage> {
-        if !visited.insert(index) {
+        // Real files nest a few storages deep; a crafted directory could
+        // nest thousands and overflow the stack.
+        if depth > 64 || !visited.insert(index) {
             return None;
         }
         let entry = self.directory.get(index)?;
         let mut entries = Vec::new();
         let child_indices = self.sibling_tree(entry.child);
-        let vba_directory = if entry.name.eq_ignore_ascii_case("VBA") {
+        // The VBA storage's `dir` stream is read once: its decoded form
+        // names the modules and goes to that one entry, never cloned into
+        // other entries of the same name.
+        let mut vba_dir = if entry.name.eq_ignore_ascii_case("VBA") {
             child_indices
                 .iter()
-                .filter_map(|index| self.directory.get(*index))
-                .find(|child| child.kind == 2 && child.name.eq_ignore_ascii_case("dir"))
-                .and_then(|child| crate::vba::VbaDirectoryStream::decode(&self.stream_data(child)))
+                .copied()
+                .find(|index| {
+                    self.directory.get(*index).is_some_and(|child| {
+                        child.kind == 2 && child.name.eq_ignore_ascii_case("dir")
+                    })
+                })
+                .map(|index| {
+                    let data = self.stream_data(&self.directory[index]);
+                    (index, crate::vba::VbaDirectoryStream::decode(&data), data)
+                })
         } else {
             None
         };
+        let vba_directory = vba_dir.as_ref().and_then(|(_, directory, _)| directory.as_ref());
         let module_descriptors = vba_directory
-            .as_ref()
             .map(|directory| directory.module_descriptors())
             .unwrap_or_default();
         for child_index in child_indices {
@@ -444,30 +471,33 @@ impl<'a> CompoundDecoder<'a> {
             };
             match child.kind {
                 1 => {
-                    if let Some(storage) = self.storage(child_index, false, visited) {
+                    if let Some(storage) = self.storage(child_index, false, depth + 1, visited) {
                         entries.push(CompoundEntry::Storage(storage));
                     }
                 }
                 2 => {
-                    let data = self.stream_data(child);
-                    let content = if child.name.eq_ignore_ascii_case("dir") {
-                        vba_directory
-                            .clone()
+                    let content = if let Some((_, directory, data)) =
+                        vba_dir.take_if(|(index, ..)| *index == child_index)
+                    {
+                        directory
                             .map(CompoundStreamContent::VbaDirectory)
                             .unwrap_or_else(|| CompoundStreamContent::decode(&child.name, &data))
-                    } else if let Some(module) = module_descriptors
-                        .iter()
-                        .find(|module| module.stream_name.eq_ignore_ascii_case(&child.name))
-                    {
-                        crate::vba::VbaModuleStream::decode(
-                            &data,
-                            module.source_offset,
-                            module.code_page,
-                        )
-                        .map(CompoundStreamContent::VbaModule)
-                        .unwrap_or_else(|| CompoundStreamContent::decode(&child.name, &data))
                     } else {
-                        CompoundStreamContent::decode(&child.name, &data)
+                        let data = self.stream_data(child);
+                        if let Some(module) = module_descriptors
+                            .iter()
+                            .find(|module| module.stream_name.eq_ignore_ascii_case(&child.name))
+                        {
+                            crate::vba::VbaModuleStream::decode(
+                                &data,
+                                module.source_offset,
+                                module.code_page,
+                            )
+                            .map(CompoundStreamContent::VbaModule)
+                            .unwrap_or_else(|| CompoundStreamContent::decode(&child.name, &data))
+                        } else {
+                            CompoundStreamContent::decode(&child.name, &data)
+                        }
                     };
                     entries.push(CompoundEntry::Stream(CompoundStream {
                         name: child.name.clone(),
@@ -495,35 +525,31 @@ impl<'a> CompoundDecoder<'a> {
         })
     }
 
+    /// The in-order walk of a red-black sibling tree. Iterative: a crafted
+    /// directory can chain tens of thousands of left siblings.
     fn sibling_tree(&self, root: u32) -> Vec<usize> {
-        fn visit(
-            directory: &[DirectoryEntry],
-            index: u32,
-            output: &mut Vec<usize>,
-            visited: &mut std::collections::HashSet<u32>,
-        ) {
-            if index == FREE_SECTOR || !visited.insert(index) {
-                return;
-            }
-            let Some(entry) = directory.get(index as usize) else {
-                return;
-            };
-            visit(directory, entry.left, output, visited);
-            output.push(index as usize);
-            visit(directory, entry.right, output, visited);
-        }
         let mut output = Vec::new();
-        visit(
-            &self.directory,
-            root,
-            &mut output,
-            &mut std::collections::HashSet::new(),
-        );
-        output
+        let mut visited = std::collections::HashSet::new();
+        let mut stack = Vec::new();
+        let mut current = root;
+        loop {
+            while current != FREE_SECTOR && visited.insert(current) {
+                let Some(entry) = self.directory.get(current as usize) else {
+                    break;
+                };
+                stack.push(current);
+                current = entry.left;
+            }
+            let Some(index) = stack.pop() else {
+                return output;
+            };
+            output.push(index as usize);
+            current = self.directory[index as usize].right;
+        }
     }
 
     fn stream_data(&self, entry: &DirectoryEntry) -> Vec<u8> {
-        let size = entry.size as usize;
+        let size = usize::try_from(entry.size).unwrap_or(usize::MAX).min(self.budget.get());
         if size == 0 {
             return Vec::new();
         }
@@ -531,7 +557,7 @@ impl<'a> CompoundDecoder<'a> {
             read_chain(
                 entry.start,
                 &self.mini_fat,
-                self.mini_fat.len() + 1,
+                (self.mini_fat.len() + 1).min(size.div_ceil(self.mini_sector_size)),
                 |index| {
                     let offset = index as usize * self.mini_sector_size;
                     self.mini_stream
@@ -540,7 +566,8 @@ impl<'a> CompoundDecoder<'a> {
                 },
             )
         } else {
-            read_chain(entry.start, &self.fat, self.fat.len() + 1, |index| {
+            let limit = (self.fat.len() + 1).min(size.div_ceil(self.sector_size));
+            read_chain(entry.start, &self.fat, limit, |index| {
                 let offset = (index as usize + 1) * self.sector_size;
                 self.data
                     .get(offset..offset + self.sector_size)
@@ -548,6 +575,7 @@ impl<'a> CompoundDecoder<'a> {
             })
         };
         output.truncate(size);
+        self.budget.set(self.budget.get() - output.len());
         output
     }
 }
@@ -744,8 +772,8 @@ fn property_code_page(value: &CompoundPropertyValue) -> Option<u16> {
     }
 }
 
-fn apply_property_code_page(value: &mut CompoundPropertyValue, code_page: u16) {
-    match value {
+fn apply_property_code_page(property: &mut CompoundPropertyValue, code_page: u16) {
+    match property {
         CompoundPropertyValue::AnsiString {
             value,
             code_page: current_code_page,
@@ -967,8 +995,8 @@ fn encode_property(value: &CompoundPropertyValue) -> Vec<u8> {
     output
 }
 
-fn encode_scalar(value: &CompoundPropertyValue) -> (u32, Vec<u8>) {
-    match value {
+fn encode_scalar(property: &CompoundPropertyValue) -> (u32, Vec<u8>) {
+    match property {
         CompoundPropertyValue::Empty => (0, Vec::new()),
         CompoundPropertyValue::Null => (1, Vec::new()),
         CompoundPropertyValue::I16(value) => (2, value.to_le_bytes().to_vec()),

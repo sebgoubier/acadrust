@@ -81,7 +81,7 @@ fn proxy_object(doc: &mut CadDocument, dwg_version: i32) -> Handle {
         ],
         ..Default::default()
     };
-    doc.objects.insert(handle, ObjectType::ProxyObject(object));
+    doc.objects.insert(handle, ObjectType::ProxyObject(Box::new(object)));
     handle
 }
 
@@ -130,7 +130,7 @@ fn proxy_object_references_and_payload_read_back() {
     let path = std::env::temp_dir().join("acadrust_proxy_object_rt.dxf");
     std::fs::write(&path, bytes).unwrap();
     let loaded = DxfReader::from_file(&path).unwrap().read().unwrap();
-    let _ = std::fs::remove_file(&path);
+    std::fs::remove_file(&path).unwrap();
     let Some(ObjectType::ProxyObject(object)) = loaded.objects.get(&handle) else {
         panic!("proxy object not read back");
     };
@@ -310,7 +310,7 @@ fn mtext_context_data_has_no_subclass_marker_and_autocad_point_codes() {
         }),
     };
     doc.objects
-        .insert(handle, ObjectType::ObjectContextData(context));
+        .insert(handle, ObjectType::ObjectContextData(Box::new(context)));
     let pairs = write_pairs(&doc);
     let rec = record(&pairs, handle);
     assert!(
@@ -336,7 +336,7 @@ fn mtext_context_data_has_no_subclass_marker_and_autocad_point_codes() {
     let path = std::env::temp_dir().join("acadrust_mtext_context_rt.dxf");
     std::fs::write(&path, DxfWriter::new(&doc).write_to_vec().unwrap()).unwrap();
     let loaded = DxfReader::from_file(&path).unwrap().read().unwrap();
-    let _ = std::fs::remove_file(&path);
+    std::fs::remove_file(&path).unwrap();
     let Some(ObjectType::ObjectContextData(read)) = loaded.objects.get(&handle) else {
         panic!("context data not read back");
     };
@@ -370,7 +370,7 @@ fn text_context_data_has_no_subclass_marker() {
         },
     };
     doc.objects
-        .insert(handle, ObjectType::ObjectContextData(context));
+        .insert(handle, ObjectType::ObjectContextData(Box::new(context)));
     let pairs = write_pairs(&doc);
     let rec = record(&pairs, handle);
     assert!(
@@ -386,7 +386,7 @@ fn text_context_data_has_no_subclass_marker() {
     let path = std::env::temp_dir().join("acadrust_text_context_rt.dxf");
     std::fs::write(&path, DxfWriter::new(&doc).write_to_vec().unwrap()).unwrap();
     let loaded = DxfReader::from_file(&path).unwrap().read().unwrap();
-    let _ = std::fs::remove_file(&path);
+    std::fs::remove_file(&path).unwrap();
     let Some(ObjectType::ObjectContextData(read)) = loaded.objects.get(&handle) else {
         panic!("context data not read back");
     };
@@ -428,7 +428,7 @@ fn context_leaf_roundtrip(
         kind,
     };
     doc.objects
-        .insert(handle, ObjectType::ObjectContextData(context));
+        .insert(handle, ObjectType::ObjectContextData(Box::new(context)));
     let rec = record(&write_pairs(&doc), handle);
     assert!(
         !rec.iter().any(|(_, v)| v == marker),
@@ -539,7 +539,7 @@ fn visibility_parameter(
         ..Default::default()
     };
     doc.objects
-        .insert(handle, ObjectType::BlockVisibilityParameter(object));
+        .insert(handle, ObjectType::BlockVisibilityParameter(Box::new(object)));
     handle
 }
 
@@ -573,10 +573,10 @@ fn alignment_grip(doc: &mut CadDocument) -> Handle {
         owner: Handle::NULL,
         dxf_name: "BLOCKALIGNMENTGRIP".to_string(),
         cpp_class_name: "AcDbBlockAlignmentGrip".to_string(),
-        data: DynamicBlockData::AlignmentGrip(BlockOrientedGrip {
+        data: DynamicBlockData::AlignmentGrip(Box::new(BlockOrientedGrip {
             grip: BlockGrip::default(),
             orientation: Vector3::new(1.0, 0.0, 0.0),
-        }),
+        })),
         ..Default::default()
     };
     doc.objects.insert(handle, ObjectType::DynamicBlock(object));

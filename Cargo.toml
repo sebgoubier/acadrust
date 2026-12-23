@@ -106,3 +106,91 @@ codegen-units = 1
 
 [profile.bench]
 inherits = "release"
+
+# Clippy lints the CI job enforces on top of its deny-by-default ones. Each
+# has no hit in the crate today: the table keeps it that way.
+[lints.clippy]
+# Development leftovers that should never reach a release.
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+# A float literal that no f64 represents exactly is silently rounded.
+lossy_float_literal = "deny"
+# Evaluation order a reader cannot see.
+mixed_read_write_in_expression = "deny"
+# `cond.then_some(x)` says what `if cond { Some(x) } else { None }` spells out.
+if_then_some_else_none = "deny"
+# String building that allocates a temporary, or reads as arithmetic.
+format_push_string = "deny"
+string_add = "deny"
+# A `Result` dropped through `.ok()` hides that it was ignored.
+unused_result_ok = "deny"
+# A comparison with a float constant that rounding can make false.
+float_cmp_const = "deny"
+# A trait method whose parameters do not keep the trait's names.
+renamed_function_params = "deny"
+# `let x = x;` rebinds a name to itself.
+shadow_same = "deny"
+# A silenced lint states why, and `#[expect]` warns once it no longer fires.
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+# `r.unwrap()` shows the error a failing `assert!(r.is_ok())` hides.
+assertions_on_result_states = "deny"
+# An error replaced by another one takes its cause with it, or names what it
+# leaves out: `|_out_of_range|`, not `|_|`.
+map_err_ignore = "deny"
+# The terminal belongs to the program that uses the crate. Tests may print
+# (`clippy.toml`).
+print_stderr = "deny"
+print_stdout = "deny"
+# A hash map's order changes on every run: it must not reach a file, a
+# returned list or an error.
+iter_over_hash_type = "deny"
+# Leaks and misused types.
+empty_drop = "deny"
+mem_forget = "deny"
+rc_mutex = "deny"
+# Roundabout forms of a plain one.
+get_unwrap = "deny"
+redundant_else = "deny"
+return_and_then = "deny"
+try_err = "deny"
+verbose_file_reads = "deny"
+# `Arc::clone(&x)` says a pointer is copied, not the data behind it.
+clone_on_ref_ptr = "deny"
+# Braces around nothing, and a `..` that matches no remaining field.
+empty_enum_variants_with_brackets = "deny"
+empty_structs_with_brackets = "deny"
+rest_pat_in_fully_bound_structs = "deny"
+# `let _ = x` hides what is thrown away: a `Result` names its error, an
+# unused value goes away.
+let_underscore_must_use = "deny"
+let_underscore_untyped = "deny"
+# `unreachable!()` claims an invariant without saying which: an
+# `#[expect]` names it where the code relies on it, a test panics with what
+# it expected. `process::exit` skips destructors, so it is left to the
+# examples that are command-line programs.
+exit = "deny"
+unreachable = "deny"
+# A byte range that ends inside a character panics. Library code slices
+# without byte offsets where it can, or says why its offsets are character
+# boundaries; tests may cut, since a panic there is a failure.
+string_slice = "deny"
+
+# Compiler lints off by default. Each has no hit in the crate today.
+[lints.rust]
+elided_lifetimes_in_paths = "deny"
+explicit_outlives_requirements = "deny"
+meta_variable_misuse = "deny"
+non_ascii_idents = "deny"
+noop_method_call = "deny"
+redundant_imports = "deny"
+redundant_lifetimes = "deny"
+single_use_lifetimes = "deny"
+trivial_casts = "deny"
+trivial_numeric_casts = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unused_import_braces = "deny"
+unused_lifetimes = "deny"
+unused_macro_rules = "deny"
+unused_qualifications = "deny"

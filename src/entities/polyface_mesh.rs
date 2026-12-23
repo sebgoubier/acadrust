@@ -554,11 +554,7 @@ impl PolyfaceMesh {
         );
 
         let len = normal.length();
-        if len > 1e-10 {
-            Some(normal / len)
-        } else {
-            None
-        }
+        (len > 1e-10).then(|| normal / len)
     }
 
     /// Calculates the area of a face.
@@ -734,11 +730,11 @@ impl Default for PolyfaceMesh {
 }
 
 impl Entity for PolyfaceMesh {
-    fn common(&self) -> &super::EntityCommon {
+    fn common(&self) -> &EntityCommon {
         &self.common
     }
 
-    fn common_mut(&mut self) -> &mut super::EntityCommon {
+    fn common_mut(&mut self) -> &mut EntityCommon {
         &mut self.common
     }
 

@@ -550,7 +550,7 @@ fn write_header_fields(w: &mut SectionWriter, v: DxfVersion, h: &HeaderVariables
     w.write_3bit_double(h.paper_space_ucs_y_axis);
 
     // UCSNAME (PSPACE)
-    w.write_handle_ref(DwgReferenceType::HardPointer, Handle::NULL);
+    w.write_handle_ref(DwgReferenceType::HardPointer, h.paper_space_ucs_handle);
 
     if r2000_plus(v) {
         // PUCSORTHOREF
@@ -577,7 +577,7 @@ fn write_header_fields(w: &mut SectionWriter, v: DxfVersion, h: &HeaderVariables
     w.write_3bit_double(h.model_space_ucs_y_axis);
 
     // UCSNAME (MSPACE)
-    w.write_handle_ref(DwgReferenceType::HardPointer, Handle::NULL);
+    w.write_handle_ref(DwgReferenceType::HardPointer, h.model_space_ucs_handle);
 
     if r2000_plus(v) {
         // UCSORTHOREF
@@ -854,7 +854,7 @@ fn write_header_fields(w: &mut SectionWriter, v: DxfVersion, h: &HeaderVariables
 
         if h.current_plotstyle_type == 3 {
             // CPSNID (only if CEPSNTYPE == 3/ByObjectId)
-            w.write_handle_ref(DwgReferenceType::HardPointer, Handle::NULL);
+            w.write_handle_ref(DwgReferenceType::HardPointer, h.current_plotstyle_handle);
         }
 
         w.write_variable_text(&h.fingerprint_guid);

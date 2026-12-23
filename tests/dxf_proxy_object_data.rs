@@ -7,6 +7,8 @@
 //! only binary data (none here) and let the data groups' own 70/90 overwrite
 //! the header; the writer then wrote `162 0 / 161 0 / 94 0` after `70 1`.
 
+#![expect(clippy::string_slice, reason = "a test that cuts a character fails, as an index or an unwrap does")]
+
 use acadrust::{DxfReader, DxfWriter};
 use std::io::Cursor;
 
@@ -140,7 +142,7 @@ fn binary_proxy_objects_are_written_with_dwg_data_format() {
         payload: ProxyPayload::from_bits(&[0xAB, 0xC0], 10),
         ..Default::default()
     };
-    doc.objects.insert(handle, ObjectType::ProxyObject(object));
+    doc.objects.insert(handle, ObjectType::ProxyObject(Box::new(object)));
     let written = String::from_utf8(DxfWriter::new(&doc).write_to_vec().expect("write dxf"))
         .unwrap()
         .replace("\r\n", "\n");
@@ -171,7 +173,7 @@ fn written_proxy_groups(
     let handle = object.handle;
     document
         .objects
-        .insert(handle, ObjectType::ProxyObject(object));
+        .insert(handle, ObjectType::ProxyObject(Box::new(object)));
     let written = String::from_utf8(
         DxfWriter::new(&document)
             .with_version(version)

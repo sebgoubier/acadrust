@@ -4,6 +4,8 @@
 //! The drawing is synthetic: a DATALINK built here, with a data map in the form AutoCAD writes in
 //! DXF (a count, then for each item its name and a value ending with `ACVALUE_END`).
 
+#![expect(clippy::string_slice, reason = "a test that cuts a character fails, as an index or an unwrap does")]
+
 use acadrust::objects::{ClassObject, ClassObjectData, DataLink, ObjectType};
 use acadrust::{CadDocument, DwgReader, DwgWriter, DxfReader, DxfWriter};
 use std::io::Cursor;
@@ -45,7 +47,7 @@ fn data_map_pairs() -> Vec<(i32, String)> {
 fn link_dxf() -> String {
     let mut document = CadDocument::new();
     let handle = document.allocate_handle();
-    let mut object = ClassObject::new(ClassObjectData::DataLink(DataLink {
+    let mut object = ClassObject::new(ClassObjectData::DataLink(Box::new(DataLink {
         data_adapter: "AcExcel".to_string(),
         description: "Quantities".to_string(),
         connection_string: CONNECTION.to_string(),
@@ -57,7 +59,7 @@ fn link_dxf() -> String {
         day: 1,
         hour: 12,
         ..DataLink::default()
-    }));
+    })));
     object.handle = handle;
     object.owner = document.header.named_objects_dict_handle;
     document
@@ -157,6 +159,7 @@ fn dwg_option_carries_the_data_map_bit_only_with_a_map() {
 
     // Without a map, the bit is not written and nothing follows.
     let mut empty = from_dxf.clone();
+    #[expect(clippy::iter_over_hash_type, reason = "each value is changed on its own")]
     for object in empty.objects.values_mut() {
         if let ObjectType::ClassObject(ClassObject {
             data: ClassObjectData::DataLink(link),
@@ -176,7 +179,7 @@ fn dwg_option_carries_the_data_map_bit_only_with_a_map() {
 }
 
 fn data_link(document: &CadDocument) -> DataLink {
-    document
+    *(document
         .objects
         .values()
         .find_map(|object| match object {
@@ -186,7 +189,7 @@ fn data_link(document: &CadDocument) -> DataLink {
             }) => Some(link.clone()),
             _ => None,
         })
-        .expect("a data link")
+        .expect("a data link"))
 }
 
 /// The groups from `DATAMAP_BEGIN` to `DATAMAP_END` of a written DXF.

@@ -422,6 +422,7 @@ pub(super) fn read_table_cell_style_data(reader: &mut DwgMergedReader) -> TableC
                 color,
                 is_invisible: visible == 0,
                 double_line_spacing,
+                line_type: Handle::from(line_type),
             },
             line_type: Handle::from(line_type),
         });
@@ -771,8 +772,8 @@ pub struct WipeoutVariablesData {
 /// ACAD_MATERIAL dictionary) and the collision was then written back to the
 /// file. Only control characters can never be part of a key.
 fn clean_dict_key(name: String) -> String {
-    match name.find(|c: char| (c as u32) < 0x20) {
-        Some(pos) => name[..pos].to_string(),
+    match name.split_once(|c: char| (c as u32) < 0x20) {
+        Some((key, _)) => key.to_string(),
         None => name,
     }
 }
@@ -780,7 +781,9 @@ fn clean_dict_key(name: String) -> String {
 pub fn read_dictionary(reader: &mut DwgMergedReader, version: DwgVersion) -> DictionaryData {
     let num_entries = safe_count(reader.read_bit_long(), reader);
 
-    let mut duplicate_cloning = 0i16;
+    // R13/R14 records have no cloning flag: such a dictionary takes the
+    // default, keep existing (1), as `Dictionary::new()` gives it.
+    let mut duplicate_cloning = 1i16;
     let mut hard_owner = false;
     if reader.dxf_version() == DxfVersion::AC1014 {
         hard_owner = reader.read_byte() != 0;
@@ -864,7 +867,7 @@ pub fn read_block_visibility_parameter(
         1 => crate::objects::BlockEvalValue::Text(reader.read_variable_text()),
         90 => crate::objects::BlockEvalValue::Long(reader.read_bit_long()),
         91 => {
-            crate::objects::BlockEvalValue::Handle(crate::types::Handle::from(reader.read_handle()))
+            crate::objects::BlockEvalValue::Handle(Handle::from(reader.read_handle()))
         }
         70 => crate::objects::BlockEvalValue::Short(reader.read_bit_short()),
         _ => crate::objects::BlockEvalValue::None,
@@ -906,7 +909,7 @@ pub fn read_block_visibility_parameter(
     let num_blocks = safe_count(reader.read_bit_long(), reader); // BL num_blocks (93)
     for _ in 0..num_blocks {
         p.all_blocks
-            .push(crate::types::Handle::from(reader.read_handle()));
+            .push(Handle::from(reader.read_handle()));
     }
 
     let num_states = safe_count(reader.read_bit_long(), reader); // BL num_states (92)
@@ -918,12 +921,12 @@ pub fn read_block_visibility_parameter(
         let nb = safe_count(reader.read_bit_long(), reader); // BL (94)
         for _ in 0..nb {
             st.visible_blocks
-                .push(crate::types::Handle::from(reader.read_handle()));
+                .push(Handle::from(reader.read_handle()));
         }
         let np = safe_count(reader.read_bit_long(), reader); // BL (95)
         for _ in 0..np {
             st.visible_params
-                .push(crate::types::Handle::from(reader.read_handle()));
+                .push(Handle::from(reader.read_handle()));
         }
         p.states.push(st);
     }
@@ -937,9 +940,9 @@ pub fn read_block_visibility_parameter(
 /// anonymous evaluated block back to its dynamic block definition.
 ///
 /// Layout: BS flag (70), then the block handle from the handle stream.
-pub fn read_block_representation_data(reader: &mut DwgMergedReader) -> crate::types::Handle {
+pub fn read_block_representation_data(reader: &mut DwgMergedReader) -> Handle {
     let _flag = reader.read_bit_short(); // BS (70)
-    crate::types::Handle::from(reader.read_handle()) // H block (3, 340)
+    Handle::from(reader.read_handle()) // H block (3, 340)
 }
 
 /// Decoded leading portion of an `AcDbField`.
@@ -967,7 +970,7 @@ pub fn read_field(reader: &mut DwgMergedReader) -> FieldReadData {
     // the handle stream: the child fields first (recovered instead from object
     // owners, so skipped here), then the referenced objects.
     for _ in 0..num_childs {
-        let _ = reader.read_handle();
+        reader.read_handle();
     }
     let mut objects = Vec::with_capacity(num_objects.max(0) as usize);
     for _ in 0..num_objects {
@@ -1207,7 +1210,7 @@ pub fn read_mlinestyle(
 pub fn read_multileader_style(
     reader: &mut DwgMergedReader,
     version: DwgVersion,
-    dxf_version: crate::types::DxfVersion,
+    dxf_version: DxfVersion,
 ) -> MultiLeaderStyleData {
     // R2010+: Version (BS, expected 2)
     if version.r2010_plus() {
@@ -1339,7 +1342,7 @@ pub fn read_multileader_style(
     }
 
     let mut unknown_flag_298 = false;
-    if dxf_version >= crate::types::DxfVersion::AC1027 {
+    if dxf_version >= DxfVersion::AC1027 {
         unknown_flag_298 = reader.read_bit();
     }
 
@@ -1926,8 +1929,6 @@ mod tests {
     use super::*;
     use crate::io::dwg::dwg_reference_type::DwgReferenceType;
     use crate::io::dwg::dwg_stream_writers::merged_writer::DwgMergedWriter;
-    use crate::io::dwg::dwg_version::DwgVersion;
-    use crate::types::DxfVersion;
 
     fn make_reader(
         dwg: DwgVersion,

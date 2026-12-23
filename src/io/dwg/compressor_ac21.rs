@@ -262,6 +262,7 @@ fn build_inverse_permutation(n: usize) -> [u8; 32] {
             assign_8(&mut forward, 2, 21);
             assign_2(&mut forward, 0, 29);
         }
+        #[expect(clippy::unreachable, reason = "the loop above leaves fewer than 32 bytes")]
         _ => unreachable!(),
     }
 
@@ -303,7 +304,7 @@ fn reorder_tables() -> [[u8; 32]; 32] {
 /// For 32-byte chunks: reverses the 4 groups of 8 bytes.
 /// For sub-32 chunks: uses the pre-computed inverse permutation table.
 #[cfg(test)]
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the inverse of the reader's 32-byte reordering, which no test calls yet")]
 fn reorder_literal_block(src: &[u8], dst: &mut [u8], tables: &[[u8; 32]; 32]) {
     let mut offset = 0;
     let len = src.len();
@@ -557,7 +558,7 @@ fn verify_decode_match(bytes: &[u8]) -> (u32, u32, u32) {
             offset = bytes[si as usize] as u32;
             si += 1;
             op = bytes[si as usize] as u32;
-            #[allow(unused_assignments)]
+            #[expect(unused_assignments, reason = "keeps the cursor in step with the bytes read, as in the other arms")]
             {
                 si += 1;
             }
@@ -569,7 +570,7 @@ fn verify_decode_match(bytes: &[u8]) -> (u32, u32, u32) {
             offset = bytes[si as usize] as u32;
             si += 1;
             op = bytes[si as usize] as u32;
-            #[allow(unused_assignments)]
+            #[expect(unused_assignments, reason = "keeps the cursor in step with the bytes read, as in the other arms")]
             {
                 si += 1;
             }
@@ -583,7 +584,7 @@ fn verify_decode_match(bytes: &[u8]) -> (u32, u32, u32) {
             length = op & 7;
             if (op & 8) == 0 {
                 op = bytes[si as usize] as u32;
-                #[allow(unused_assignments)]
+                #[expect(unused_assignments, reason = "keeps the cursor in step with the bytes read, as in the other arms")]
                 {
                     si += 1;
                 }
@@ -593,7 +594,7 @@ fn verify_decode_match(bytes: &[u8]) -> (u32, u32, u32) {
                 length = ((bytes[si as usize] as u32) << 3) + length;
                 si += 1;
                 op = bytes[si as usize] as u32;
-                #[allow(unused_assignments)]
+                #[expect(unused_assignments, reason = "keeps the cursor in step with the bytes read, as in the other arms")]
                 {
                     si += 1;
                 }
@@ -604,7 +605,7 @@ fn verify_decode_match(bytes: &[u8]) -> (u32, u32, u32) {
             length = op >> 4;
             offset = op & 0x0F;
             op = bytes[si as usize] as u32;
-            #[allow(unused_assignments)]
+            #[expect(unused_assignments, reason = "keeps the cursor in step with the bytes read, as in the other arms")]
             {
                 si += 1;
             }
@@ -641,11 +642,10 @@ fn encode_literal_length(dest: &mut Vec<u8>, length: u32) {
                     dest.push((remaining & 0xFF) as u8);
                     dest.push(((remaining >> 8) & 0xFF) as u8);
                     break;
-                } else {
-                    dest.push(0xFF);
-                    dest.push(0xFF);
-                    remaining -= 0xFFFF;
                 }
+                dest.push(0xFF);
+                dest.push(0xFF);
+                remaining -= 0xFFFF;
             }
         }
     }
@@ -894,6 +894,7 @@ impl<'a> Ac21Compressor<'a> {
 
                 let lit_len = pos - literal_start;
 
+                #[expect(clippy::unreachable, reason = "the loop above leaves at least 8 literal bytes before the end")]
                 if lit_len >= 8 {
                     self.emit_long_literal_run(literal_start, lit_len);
                     last_was_match = false;

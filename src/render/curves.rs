@@ -127,15 +127,6 @@ pub(crate) fn point_chains(point: &Point, mode: i16, size: f64) -> Vec<Vec<Vecto
     chains
 }
 
-pub(crate) fn path_rings(hatch: &Hatch) -> Vec<Vec<Vector3>> {
-    hatch
-        .paths
-        .iter()
-        .map(|path| path_ring(hatch, path))
-        .filter(|ring| ring.len() >= 3)
-        .collect()
-}
-
 pub(crate) fn boundary_curves(hatch: &Hatch, path: &crate::entities::BoundaryPath) -> Vec<Curve> {
     let mut curves = Vec::new();
     for edge in &path.edges {
@@ -333,7 +324,36 @@ pub(crate) fn to_world(hatch: &Hatch, point: Vector3) -> Vector3 {
     Matrix3::arbitrary_axis(hatch.normal) * point
 }
 
+/// The two triangles of a four-cornered ring that crosses itself, meeting at
+/// the crossing: how a SOLID with its corners given "out of order" shows. A
+/// fan over such a ring fills a shape that is not there.
+fn bow_tie(ring: &[Vector3]) -> Option<Vec<Vector3>> {
+    let &[a, b, c, d] = ring else { return None };
+    // Where segment pq meets rs, if each crosses the other between its ends.
+    let meet = |p: Vector3, q: Vector3, r: Vector3, s: Vector3| {
+        let side = (q - p).cross(&(s - r));
+        let over = side.dot(&side);
+        if over <= 1e-24 {
+            return None;
+        }
+        let t = (r - p).cross(&(s - r)).dot(&side) / over;
+        let u = (r - p).cross(&(q - p)).dot(&side) / over;
+        let x = p + (q - p) * t;
+        // Edges of a warped face can pass each other without meeting.
+        let meets = (x - (r + (s - r) * u)).length() <= 1e-9 * (q - p).length();
+        (meets && t > 1e-9 && t < 1.0 - 1e-9 && u > 1e-9 && u < 1.0 - 1e-9).then_some(x)
+    };
+    if let Some(x) = meet(a, b, c, d) {
+        Some(vec![a, x, d, x, b, c])
+    } else {
+        meet(b, c, d, a).map(|x| vec![a, b, x, x, c, d])
+    }
+}
+
 pub(crate) fn fan_triangles(ring: &[Vector3]) -> Vec<Vector3> {
+    if let Some(bow_tie) = bow_tie(ring) {
+        return bow_tie;
+    }
     if ring.len() < 3 {
         return Vec::new();
     }
@@ -365,7 +385,7 @@ fn arc_points_wcs(
 const HATCH_RING_STEP_DEGREES: f64 = 1.0;
 const HATCH_RING_MAX_STEPS: usize = 720;
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "one argument per parameter of the geometry it computes")]
 fn arc_points_stepped(
     center: Vector3,
     axes: (Vector3, Vector3),
@@ -793,7 +813,7 @@ fn elliptic_bounds(
     let axes = [(u.x, v.x), (u.y, v.y), (u.z, v.z)];
     let mut low = [0.0; 3];
     let mut high = [0.0; 3];
-    if !start.is_finite() || !sweep.is_finite() || sweep.abs() >= std::f64::consts::TAU {
+    if !start.is_finite() || !sweep.is_finite() || sweep.abs() >= TAU {
         // A full turn (or more): each coordinate swings by its amplitude.
         for (axis, (a, b)) in axes.iter().enumerate() {
             let reach = a.hypot(*b);
@@ -1062,9 +1082,7 @@ fn elliptic_length(u: Vector3, v: Vector3, start: f64, sweep: f64) -> f64 {
     let (uu, vv, uv) = (u.dot(&u), v.dot(&v), u.dot(&v));
     let scale = (uu + vv).max(1e-300);
     if (uu - vv).abs() <= 1e-9 * scale && uv.abs() <= 1e-9 * scale {
-        // The speed at t = 0, as before: circles keep their previous lengths
-        // bit for bit.
-        return elliptic_speed(u, v, 0.0) * sweep.abs();
+        return uu.sqrt() * sweep.abs();
     }
     // Simpson's rule, on an even number of intervals of at most 1/64 turn.
     let steps = 2 * ((sweep.abs() * 32.0 / TAU).ceil() as usize).max(1);
@@ -1367,7 +1385,7 @@ fn nurbs_curve_parts(
         return Vec::new();
     }
     let degree = degree.clamp(1, count - 1);
-    let knots =
+    let mut knots =
         if knots.len() == count + degree + 1 && knots.windows(2).all(|pair| pair[1] >= pair[0]) {
             knots.to_vec()
         } else {
@@ -1387,7 +1405,6 @@ fn nurbs_curve_parts(
             [point.x * weight, point.y * weight, point.z * weight, weight]
         })
         .collect();
-    let mut knots = knots;
     let mut interior = Vec::new();
     let domain_start = knots[degree];
     let domain_end = knots[knots.len() - degree - 1];
@@ -1863,11 +1880,7 @@ fn wrap_into_sweep(t: f64, start: f64, sweep: f64) -> Option<f64> {
     }
     let rel = (t - start).rem_euclid(TAU);
     if sweep >= 0.0 {
-        if rel <= sweep + 1e-6 {
-            Some(start + rel.min(sweep))
-        } else {
-            None
-        }
+        (rel <= sweep + 1e-6).then(|| start + rel.min(sweep))
     } else if rel >= TAU + sweep - 1e-6 {
         Some(start - (TAU - rel).min(-sweep))
     } else if rel <= 1e-6 {

@@ -19,6 +19,7 @@ use crate::entities::table::{CellValue, CellValueType, Table};
 use crate::entities::{EntityCommon, EntityType};
 use crate::objects::{Dictionary, Field, FieldChildValue, FieldList, ObjectType};
 use crate::types::Handle;
+use std::fmt::Write as _;
 
 /// Environment values the field engine cannot derive from the document alone.
 /// Implemented by the host application; every method has a "don't know" default
@@ -100,7 +101,11 @@ impl Default for DateLocale {
             "Friday",
             "Saturday",
         ]);
-        let abbr = |v: &[String]| v.iter().map(|x| x[..3].to_string()).collect::<Vec<_>>();
+        let abbr = |v: &[String]| {
+            v.iter()
+                .map(|x| x.chars().take(3).collect::<String>())
+                .collect::<Vec<_>>()
+        };
         Self {
             months_abbr: abbr(&months).try_into().unwrap(),
             days_abbr: abbr(&days).try_into().unwrap(),
@@ -213,6 +218,10 @@ fn eval_field(
 
 /// Substitute each `%<\_FldIdx N>%` marker in a container's template with the
 /// evaluation of its Nth child field, keeping the surrounding MTEXT codes.
+#[expect(
+    clippy::string_slice,
+    reason = "offsets come from `find` on the same string plus ASCII delimiter lengths"
+)]
 fn eval_template(
     doc: &CadDocument,
     container: &FieldDef,
@@ -272,6 +281,10 @@ fn eval_acexpr_value(
     let body = code.trim().strip_prefix("\\AcExpr").unwrap_or(code);
     // The formula's own format follows the expression; a nested field's
     // `\f "…"` sits inside its `%<…>%` and belongs to that field.
+    #[expect(
+        clippy::string_slice,
+        reason = "`top_level_find` returns where the ASCII pattern starts in the same string"
+    )]
     let (expr, fmt) = match top_level_find(body, "\\f ") {
         Some(fp) => (body[..fp].trim(), format_of(&body[fp + 3..])),
         None => (body.trim(), String::new()),
@@ -398,6 +411,7 @@ fn nested_number(
 
 /// The first number written in `text` (`+1.25`, `-3`, `1,234.50`, `12,5`),
 /// ignoring MTEXT codes and any prefix or suffix around it.
+#[expect(clippy::string_slice, reason = "the offset comes from `find` on the same string")]
 fn number_in_text(text: &str) -> Option<f64> {
     let plain = mtext_plain(text);
     let s = plain.trim();
@@ -443,7 +457,7 @@ fn mtext_plain(s: &str) -> String {
                 }
                 _ => {}
             },
-            c => out.push(c),
+            _ => out.push(c),
         }
     }
     out
@@ -564,7 +578,7 @@ struct ExprParser<'a> {
     host: Handle,
 }
 
-impl<'a> ExprParser<'a> {
+impl ExprParser<'_> {
     fn parse_all(&mut self) -> ExprResult {
         let v = self.parse_expr()?;
         self.skip_ws();
@@ -667,13 +681,17 @@ impl<'a> ExprParser<'a> {
     /// inline, `%<\AcObjProp Object(%<\_ObjId n>%).Area>%` (Field dialog
     /// previews).
     fn parse_nested_field(&mut self) -> ExprResult {
-        let rest = std::str::from_utf8(&self.s[self.i..]).map_err(|_| ExprError::Invalid)?;
+        let rest = std::str::from_utf8(&self.s[self.i..]).map_err(|_not_utf8| ExprError::Invalid)?;
         let len = field_marker_len(rest).ok_or(ExprError::Invalid)?;
+        #[expect(
+            clippy::string_slice,
+            reason = "`field_marker_len` measured a marker opening with `%<` and closing with `>%`"
+        )]
         let inner = rest[2..len - 2].trim();
         self.i += len;
         let ctx = self.ctx.ok_or(ExprError::Unresolved)?;
         if let Some(n) = inner.strip_prefix("\\_FldIdx ") {
-            let n: usize = n.trim().parse().map_err(|_| ExprError::Invalid)?;
+            let n: usize = n.trim().parse().map_err(|_not_a_number| ExprError::Invalid)?;
             let kid = *self.kids.get(n).ok_or(ExprError::Unresolved)?;
             return nested_number(self.doc, kid, ctx, self.host);
         }
@@ -706,9 +724,9 @@ impl<'a> ExprParser<'a> {
             }
             self.i += 1;
         }
-        let text = std::str::from_utf8(&self.s[start..self.i]).map_err(|_| ExprError::Invalid)?;
+        let text = std::str::from_utf8(&self.s[start..self.i]).map_err(|_not_utf8| ExprError::Invalid)?;
         if real {
-            text.parse().map(Num::Real).map_err(|_| ExprError::Invalid)
+            text.parse().map(Num::Real).map_err(|_not_a_number| ExprError::Invalid)
         } else {
             int_checked(text.parse().ok())
         }
@@ -719,7 +737,7 @@ impl<'a> ExprParser<'a> {
             self.i += 1;
         }
         let name = std::str::from_utf8(&self.s[start..self.i])
-            .map_err(|_| ExprError::Invalid)?
+            .map_err(|_not_utf8| ExprError::Invalid)?
             .to_lowercase();
         if self.peek() == Some(b'(') {
             self.i += 1;
@@ -745,14 +763,15 @@ impl<'a> ExprParser<'a> {
     }
     fn parse_table_ref(&mut self) -> ExprResult {
         self.skip_ws();
-        let rest = std::str::from_utf8(&self.s[self.i..]).map_err(|_| ExprError::Invalid)?;
+        let rest = std::str::from_utf8(&self.s[self.i..]).map_err(|_not_utf8| ExprError::Invalid)?;
         let end = rest.find(">%").ok_or(ExprError::Invalid)?;
+        #[expect(clippy::string_slice, reason = "the offset comes from `find` on the same string")]
         let marker = &rest[..end];
         let handle = if let Some(n) = marker.strip_prefix("%<\\_ObjIdx ") {
-            let idx: usize = n.trim().parse().map_err(|_| ExprError::Invalid)?;
+            let idx: usize = n.trim().parse().map_err(|_not_a_number| ExprError::Invalid)?;
             *self.objects.get(idx).ok_or(ExprError::Unresolved)?
         } else if let Some(n) = marker.strip_prefix("%<\\_ObjId ") {
-            Handle::new(n.trim().parse().map_err(|_| ExprError::Invalid)?)
+            Handle::new(n.trim().parse().map_err(|_not_a_number| ExprError::Invalid)?)
         } else {
             return Err(ExprError::Invalid);
         };
@@ -849,7 +868,7 @@ fn cell_value(doc: &CadDocument, table: &Table, col: usize, row: usize, depth: u
             return CellNum::Unknown;
         }
         let body = f.code.trim().strip_prefix("\\AcExpr").unwrap_or(&f.code);
-        let expr = body.find("\\f ").map_or(body, |fp| &body[..fp]).trim();
+        let expr = body.split_once("\\f ").map_or(body, |(expr, _)| expr).trim();
         let mut p = ExprParser {
             doc,
             s: expr.as_bytes(),
@@ -964,8 +983,8 @@ fn objprop_parts(code: &str) -> Option<(&str, String)> {
         return None;
     }
     let fmt = code
-        .find("\\f ")
-        .map(|p| format_of(&code[p + 3..]))
+        .split_once("\\f ")
+        .map(|(_, f)| format_of(f))
         .unwrap_or_default();
     Some((prop, fmt))
 }
@@ -1126,14 +1145,13 @@ fn named_object_name(doc: &CadDocument, h: Handle) -> Option<String> {
 
 /// Substring strictly between `a` and the next `b` following it.
 fn between<'a>(s: &'a str, a: &str, b: &str) -> Option<&'a str> {
-    let start = s.find(a)? + a.len();
-    let end = s[start..].find(b)? + start;
-    Some(&s[start..end])
+    let (_, rest) = s.split_once(a)?;
+    Some(rest.split_once(b)?.0)
 }
 
 /// The substring immediately after `a` (to the end).
 fn after<'a>(s: &'a str, a: &str) -> Option<&'a str> {
-    s.find(a).map(|p| &s[p + a.len()..])
+    s.split_once(a).map(|(_, rest)| rest)
 }
 
 fn object_property(doc: &CadDocument, e: &EntityType, prop: &str) -> Option<PropVal> {
@@ -1242,9 +1260,9 @@ fn object_property(doc: &CadDocument, e: &EntityType, prop: &str) -> Option<Prop
         | "YEffectiveScaleFactor"
         | "ZEffectiveScaleFactor" => match e {
             EntityType::Insert(i) => {
-                let s = match &prop[..1] {
-                    "X" => i.x_scale(),
-                    "Y" => i.y_scale(),
+                let s = match prop.chars().next() {
+                    Some('X') => i.x_scale(),
+                    Some('Y') => i.y_scale(),
                     _ => i.z_scale(),
                 };
                 // The effective scale leaves out the block-unit conversion.
@@ -1266,6 +1284,17 @@ fn object_property(doc: &CadDocument, e: &EntityType, prop: &str) -> Option<Prop
         },
         "InsUnitsFactor" => match e {
             EntityType::Insert(i) => PropVal::Num(insert_unit_factor(doc, i)),
+            _ => return None,
+        },
+        // A layout viewport's annotation scale, by its name (`1:100`).
+        "AnnotationScale" => match e {
+            EntityType::Viewport(_) => {
+                let scale = doc.viewport_annotation_scale(c.handle)?;
+                match doc.objects.get(&scale)? {
+                    ObjectType::Scale(scale) => PropVal::Text(scale.name.clone()),
+                    _ => return None,
+                }
+            }
             _ => return None,
         },
         // View/section-specific properties (StartIdentifier, EndIdentifier,
@@ -1541,11 +1570,10 @@ fn eval_acvar(
     // the address when the text is empty.
     if let Some(rest) = body.strip_prefix("\\href") {
         let rest = rest.trim_start().strip_prefix('"')?;
-        let end = rest.find('"')?;
-        let target = &rest[..end];
-        let fmt = rest[end + 1..]
-            .find("\\f ")
-            .map(|fp| format_of(&rest[end + 1 + fp + 3..]))
+        let (target, tail) = rest.split_once('"')?;
+        let fmt = tail
+            .split_once("\\f ")
+            .map(|(_, f)| format_of(f))
             .unwrap_or_default();
         let (url, rest) = target.split_once('#').unwrap_or((target, ""));
         let (_location, rest) = rest.split_once('#').unwrap_or(("", rest));
@@ -1554,8 +1582,8 @@ fn eval_acvar(
         return Some(text_case(shown.to_string(), &fmt));
     }
 
-    let (name, fmt) = match body.find("\\f ") {
-        Some(fp) => (body[..fp].trim(), format_of(&body[fp + 3..])),
+    let (name, fmt) = match body.split_once("\\f ") {
+        Some((name, f)) => (name.trim(), format_of(f)),
         None => (body, String::new()),
     };
     let si = &doc.summary_info;
@@ -1656,6 +1684,7 @@ fn eval_acvar(
             .get(..9)
             .is_some_and(|p| p.eq_ignore_ascii_case("CustomDP.")) =>
         {
+            #[expect(clippy::string_slice, reason = "`get(..9)` matched the ASCII prefix above")]
             let wanted = &name[9..];
             si.custom_properties
                 .iter()
@@ -1747,6 +1776,7 @@ fn host_layout<'a>(
         .find(|l| Some(l.block_record) == owner)
         .or_else(|| layouts().find(|l| Some(l.name.as_str()) == ctab.as_deref()))
         .or_else(|| layouts().find(|l| l.name.eq_ignore_ascii_case("Model")))
+        .map(|l| &**l)
 }
 
 pub(crate) fn plot_scale_text(doc: &CadDocument, scale: f64, fmt: &str) -> String {
@@ -1807,6 +1837,10 @@ struct Picture {
 }
 
 impl Picture {
+    #[expect(
+        clippy::string_slice,
+        reason = "offsets come from `find` and from runs of ASCII characters on the same string"
+    )]
     fn parse(pic: &str) -> Self {
         let mut p = Picture::default();
         let mut rest = pic;
@@ -1900,6 +1934,10 @@ impl Picture {
         }
     }
 
+    #[expect(
+        clippy::string_slice,
+        reason = "`slot` is a length `lit` had while it was built by appending"
+    )]
     fn wrap(&self, value: &str) -> String {
         let num = format!("{}{value}{}", self.pre, self.suf);
         match self.slot {
@@ -2026,7 +2064,7 @@ fn unit_text(v: f64, mode: i64, prec: usize, z: Zeros, ds: char, th: Option<char
             }
             None => int.to_string(),
         };
-        int + &frac
+        format!("{int}{frac}")
     };
     // Whole units and a reduced 1/2^prec fraction.
     let fraction = |x: f64| {
@@ -2058,6 +2096,7 @@ fn unit_text(v: f64, mode: i64, prec: usize, z: Zeros, ds: char, th: Option<char
                 n = scaled(e);
             }
             let digits = format!("{:01$.0}", n, prec + 1);
+            #[expect(clippy::string_slice, reason = "the mantissa is formatted as ASCII digits")]
             let m = match prec {
                 0 => digits,
                 _ => format!("{}{ds}{}", &digits[..1], &digits[1..]),
@@ -2119,7 +2158,7 @@ fn angle_text(rad: f64, mode: i64, prec: usize, z: Zeros, normalize: bool) -> St
             s = s.trim_end_matches('0').trim_end_matches('.').to_string();
         }
         if z.leading {
-            if let Some(i) = s.find("0.").filter(|&i| s[..i].chars().all(|c| c == '-')) {
+            if let Some(i) = s.find("0.").filter(|&i| s.bytes().take(i).all(|b| b == b'-')) {
                 s.remove(i);
             }
         }
@@ -2210,14 +2249,15 @@ fn nonempty(s: &str) -> Option<String> {
 }
 
 fn filename_parts(p: &str, bits: u32) -> Option<String> {
+    #[expect(
+        clippy::string_slice,
+        reason = "the offset comes from `rfind` of an ASCII character on the same string"
+    )]
     let (dir, sep, base) = match p.rfind(['/', '\\']) {
         Some(i) => (&p[..i], &p[i..i + 1], &p[i + 1..]),
         None => ("", "\\", p),
     };
-    let (stem, ext) = match base.rfind('.') {
-        Some(i) => (&base[..i], &base[i + 1..]),
-        None => (base, ""),
-    };
+    let (stem, ext) = base.rsplit_once('.').unwrap_or((base, ""));
     let mut s = String::new();
     if bits & 1 != 0 {
         s.push_str(dir);
@@ -2280,8 +2320,8 @@ fn diesel_macro(doc: &CadDocument, inner: &str, ctx: &dyn FieldContext) -> Optio
     let func = parts[0].trim().to_lowercase();
     let raw: Vec<&str> = parts[1..].iter().map(|s| s.trim()).collect();
     let ev = |i: usize| -> Option<String> {
-        raw.get(i)
-            .and_then(|a| diesel_eval(doc, a.trim_matches('"'), ctx))
+        let a = raw.get(i)?;
+        diesel_eval(doc, a.trim_matches('"'), ctx)
     };
 
     // Control-flow functions evaluate their branches lazily.
@@ -2536,43 +2576,25 @@ pub fn format_dt_in(dt: (i64, u32, u32, u32, u32, u32), fmt: &str, loc: &DateLoc
         }
         let ampm = if h < 12 { &loc.am } else { &loc.pm };
         match c {
-            'd' => out.push_str(&match n {
-                1 => d.to_string(),
-                2 => format!("{:02}", d),
-                3 => loc.days_abbr[wd].clone(),
-                _ => loc.days[wd].clone(),
-            }),
-            'M' => out.push_str(&match n {
-                1 => mo.to_string(),
-                2 => format!("{:02}", mo),
-                3 => loc.months_abbr[month].clone(),
-                _ => loc.months[month].clone(),
-            }),
-            'y' => out.push_str(&match n {
-                1 => (y % 100).unsigned_abs().to_string(),
-                2 => format!("{:02}", (y % 100).unsigned_abs()),
-                _ => format!("{:0width$}", y, width = n),
-            }),
-            'h' => out.push_str(&if n == 1 {
-                h12.to_string()
-            } else {
-                format!("{:02}", h12)
-            }),
-            'H' => out.push_str(&if n == 1 {
-                h.to_string()
-            } else {
-                format!("{:02}", h)
-            }),
-            'm' => out.push_str(&if n == 1 {
-                mi.to_string()
-            } else {
-                format!("{:02}", mi)
-            }),
-            's' => out.push_str(&if n == 1 {
-                s.to_string()
-            } else {
-                format!("{:02}", s)
-            }),
+            // One letter writes the number as is, two pad it to two digits.
+            'd' => match n {
+                1 | 2 => write!(out, "{d:0n$}").unwrap(),
+                3 => out.push_str(&loc.days_abbr[wd]),
+                _ => out.push_str(&loc.days[wd]),
+            },
+            'M' => match n {
+                1 | 2 => write!(out, "{mo:0n$}").unwrap(),
+                3 => out.push_str(&loc.months_abbr[month]),
+                _ => out.push_str(&loc.months[month]),
+            },
+            'y' => match n {
+                1 | 2 => write!(out, "{:0n$}", (y % 100).unsigned_abs()).unwrap(),
+                _ => write!(out, "{y:0n$}").unwrap(),
+            },
+            'h' => write!(out, "{h12:0w$}", w = n.min(2)).unwrap(),
+            'H' => write!(out, "{h:0w$}", w = n.min(2)).unwrap(),
+            'm' => write!(out, "{mi:0w$}", w = n.min(2)).unwrap(),
+            's' => write!(out, "{s:0w$}", w = n.min(2)).unwrap(),
             't' => {
                 if n == 1 {
                     out.extend(ampm.chars().next());
@@ -2635,10 +2657,10 @@ fn edtime(jd: f64, pic: &str) -> String {
     let day = DAYS[(wd as usize) % 7];
     let toks: [(&str, String); 17] = [
         ("MONTH", month.to_string()),
-        ("MON", month[..3].to_string()),
+        ("MON", month.chars().take(3).collect()),
         ("MO", format!("{:02}", mo)),
         ("DDDD", day.to_string()),
-        ("DDD", day[..3].to_string()),
+        ("DDD", day.chars().take(3).collect()),
         ("DD", format!("{:02}", d)),
         ("YYYY", format!("{:04}", y)),
         ("YY", format!("{:02}", (y % 100).unsigned_abs())),
@@ -2665,7 +2687,7 @@ fn edtime(jd: f64, pic: &str) -> String {
             }
         }
         if chars[i] == 'H' {
-            out.push_str(&format!("{}", hh));
+            write!(out, "{}", hh).unwrap();
             i += 1;
             continue;
         }
@@ -2729,8 +2751,8 @@ fn code_word(code: &str, n: usize) -> Option<&str> {
 }
 
 fn code_format(code: &str) -> &str {
-    code.find("\\f ")
-        .map(|p| code[p + 3..].trim().trim_matches('"'))
+    code.split_once("\\f ")
+        .map(|(_, f)| f.trim().trim_matches('"'))
         .unwrap_or("")
 }
 
@@ -2747,6 +2769,50 @@ enum TextHostKind {
     Text,
     AttributeDefinition,
     Attribute,
+}
+
+type TableBlockPlan = (
+    Vec<((usize, usize), crate::entities::MText)>,
+    Vec<crate::entities::Line>,
+    Vec<crate::entities::Solid>,
+);
+
+/// A table's picture block is drawn at the table's insertion point without
+/// a rotation of its own, so it holds the table already turned to its
+/// horizontal direction: the plan, laid out along +X, is turned about the
+/// insertion point (the block origin) to that direction.
+fn along_table_direction(
+    t: &Table,
+    (mut texts, mut lines, mut fills): TableBlockPlan,
+) -> TableBlockPlan {
+    use crate::types::Vector3;
+    let direction = t.horizontal_direction;
+    let length = direction.x.hypot(direction.y);
+    if !length.is_finite() || length < 1e-12 {
+        return (texts, lines, fills);
+    }
+    let (cos, sin) = (direction.x / length, direction.y / length);
+    if (cos - 1.0).abs() < 1e-15 && sin.abs() < 1e-15 {
+        return (texts, lines, fills);
+    }
+    let turn = |p: Vector3| Vector3::new(p.x * cos - p.y * sin, p.x * sin + p.y * cos, p.z);
+    let angle = sin.atan2(cos);
+    for (_, text) in &mut texts {
+        text.insertion_point = turn(text.insertion_point);
+        text.rotation = angle;
+        text.dwg_x_direction = None;
+    }
+    for line in &mut lines {
+        line.start = turn(line.start);
+        line.end = turn(line.end);
+    }
+    for fill in &mut fills {
+        fill.first_corner = turn(fill.first_corner);
+        fill.second_corner = turn(fill.second_corner);
+        fill.third_corner = turn(fill.third_corner);
+        fill.fourth_corner = turn(fill.fourth_corner);
+    }
+    (texts, lines, fills)
 }
 
 impl CadDocument {
@@ -2802,7 +2868,7 @@ impl CadDocument {
             use crate::tables::TableEntry;
             let mut app = crate::tables::AppId::new("PE_URL");
             app.set_handle(self.allocate_handle());
-            self.app_ids.add(app).ok();
+            _ = self.app_ids.add(app);
         }
 
         let mut checksum = CellValue::number(field_text_checksum(&display));
@@ -2899,7 +2965,7 @@ impl CadDocument {
                 match named {
                     Some((_, n)) if n.cell_style.content_format.text_height > 0.0 => (
                         n.cell_style.content_format.text_height,
-                        n.cell_style.content_format.cell_alignment as i32,
+                        n.cell_style.content_format.cell_alignment,
                     ),
                     _ => {
                         let rs = [&s.title_row_style, &s.header_row_style, &s.data_row_style][kind];
@@ -3183,7 +3249,7 @@ impl CadDocument {
             return None;
         };
         let t = (**t).clone();
-        let (texts, lines, fills) = self.table_block_plan(&t, extra);
+        let (texts, lines, fills) = along_table_direction(&t, self.table_block_plan(&t, extra));
         let record = t
             .block_record_handle
             .and_then(|h| self.block_records.iter().find(|r| r.handle == h))
@@ -3203,9 +3269,10 @@ impl CadDocument {
             let r = |v: f64| format!("{:.9}", v + 0.0);
             match e {
                 EntityType::MText(m) => Some(format!(
-                    "T {} {} {} {} {} {:?} {:?} {:?}",
+                    "T {} {} {} {} {} {} {:?} {:?} {:?}",
                     r(m.insertion_point.x),
                     r(m.insertion_point.y),
+                    r(m.rotation),
                     r(m.height),
                     r(m.rectangle_width),
                     m.attachment_point as i32,
@@ -3313,6 +3380,7 @@ impl CadDocument {
 
         // Detach the kept dictionaries so removing the old texts does not take
         // the cell fields with them; they are reattached to the new texts below.
+        #[expect(clippy::iter_over_hash_type, reason = "each value is changed on its own")]
         for (xdict, _) in carried.values() {
             if let Some(ObjectType::Dictionary(d)) = self.objects.get_mut(xdict) {
                 d.owner = Handle::NULL;
@@ -3359,7 +3427,7 @@ impl CadDocument {
         // Cell backgrounds first, under the texts and the grid.
         for mut f in fills {
             f.common.owner_handle = owner;
-            let _ = self.add_entity(EntityType::Solid(f));
+            self.push_entity(EntityType::Solid(f));
         }
         for (cell, mut m) in texts {
             m.common.owner_handle = owner;
@@ -3378,7 +3446,7 @@ impl CadDocument {
         }
         for mut l in lines {
             l.common.owner_handle = owner;
-            let _ = self.add_entity(EntityType::Line(l));
+            self.push_entity(EntityType::Line(l));
         }
         Some(handles)
     }
@@ -3540,6 +3608,7 @@ impl CadDocument {
             self.objects.remove(handle);
             self.fields.remove(handle);
         }
+        #[expect(clippy::iter_over_hash_type, reason = "each value is changed on its own")]
         for object in self.objects.values_mut() {
             if let ObjectType::FieldList(list) = object {
                 list.fields.retain(|handle| !doomed.contains(handle));
@@ -3585,7 +3654,7 @@ impl CadDocument {
                     objects: f.referenced_objects.clone(),
                 },
             );
-            self.objects.insert(f.handle, ObjectType::Field(f));
+            self.objects.insert(f.handle, ObjectType::Field(Box::new(f)));
         }
     }
 
@@ -3610,6 +3679,7 @@ impl CadDocument {
             self.objects.remove(h);
             self.fields.remove(h);
         }
+        #[expect(clippy::iter_over_hash_type, reason = "each value is changed on its own")]
         for obj in self.objects.values_mut() {
             if let ObjectType::FieldList(l) = obj {
                 l.fields.retain(|h| !doomed.contains(h));
@@ -4035,6 +4105,10 @@ impl CadDocument {
 /// A formula's operand fields written inline (`%<\AcObjProp …>%`), taken out
 /// as fields of their own: the formula refers to the n-th as
 /// `%<\_FldIdx n>%`, and each keeps the objects its `%<\_ObjIdx k>%` name.
+#[expect(
+    clippy::string_slice,
+    reason = "offsets come from `find` and `field_marker_len` on the same string"
+)]
 fn split_operands(mut field: NewField) -> (NewField, Vec<NewField>) {
     if field.evaluator != "AcExpr" {
         return (field, Vec::new());
@@ -4053,7 +4127,7 @@ fn split_operands(mut field: NewField) -> (NewField, Vec<NewField>) {
             continue;
         };
         code.push_str(&rest[..at]);
-        code.push_str(&format!("%<\\_FldIdx {}>%", operands.len()));
+        write!(code, "%<\\_FldIdx {}>%", operands.len()).unwrap();
         let mut objects = Vec::new();
         let mut operand = NewField::new(renumber_objects(inner, &field.objects, &mut objects), "");
         operand.objects = objects;
@@ -4072,6 +4146,10 @@ fn split_operands(mut field: NewField) -> (NewField, Vec<NewField>) {
 
 /// `code` with each `%<\_ObjIdx j>%`, an index into `from`, renumbered to
 /// that object's place in `into`, where it is added if it is not yet.
+#[expect(
+    clippy::string_slice,
+    reason = "offsets come from `find` on the same string plus ASCII delimiter lengths"
+)]
 fn renumber_objects(code: &str, from: &[Handle], into: &mut Vec<Handle>) -> String {
     const KEY: &str = "%<\\_ObjIdx ";
     let mut out = String::new();
@@ -4093,7 +4171,7 @@ fn renumber_objects(code: &str, from: &[Handle], into: &mut Vec<Handle>) -> Stri
                     into.push(*object);
                     into.len() - 1
                 });
-                out.push_str(&format!("{KEY}{k}>%"));
+                write!(out, "{KEY}{k}>%").unwrap();
             }
             None => out.push_str(&rest[at..at + KEY.len() + end + 2]),
         }
@@ -4111,6 +4189,10 @@ pub fn inline_code(doc: &CadDocument, field: Handle) -> Option<(String, Vec<Hand
     inline_code_at(doc, doc.fields.get(&field)?, 0)
 }
 
+#[expect(
+    clippy::string_slice,
+    reason = "offsets come from `find` on the same string plus ASCII delimiter lengths"
+)]
 fn inline_code_at(doc: &CadDocument, field: &FieldDef, depth: u8) -> Option<(String, Vec<Handle>)> {
     // A damaged drawing can link child fields in a loop.
     if depth >= 16 {
@@ -4136,7 +4218,7 @@ fn inline_code_at(doc: &CadDocument, field: &FieldDef, depth: u8) -> Option<(Str
             Some(kid) => {
                 let (code, kid_objects) = inline_code_at(doc, kid, depth + 1)?;
                 let code = renumber_objects(&code, &kid_objects, &mut objects);
-                out.push_str(&format!("%<{code}>%"));
+                write!(out, "%<{code}>%").unwrap();
             }
             None => out.push_str(&rest[at..at + KEY.len() + end + 2]),
         }
@@ -4309,18 +4391,17 @@ fn template_display(template: &str, children: &[NewField], mtext: bool) -> Optio
 fn fill_template<S: AsRef<str>>(template: &str, shown: &[S], mtext: bool) -> Option<String> {
     let mut out = String::new();
     let mut rest = template;
-    while let Some(p) = rest.find("%<\\_FldIdx ") {
-        out.push_str(&rest[..p]);
-        let after = &rest[p + 11..];
-        let end = after.find(">%")?;
-        let idx: usize = after[..end].trim().parse().ok()?;
+    while let Some((before, after)) = rest.split_once("%<\\_FldIdx ") {
+        out.push_str(before);
+        let (idx, next) = after.split_once(">%")?;
+        let idx: usize = idx.trim().parse().ok()?;
         let shown = shown.get(idx)?.as_ref();
         out.push_str(&if mtext {
             mtext_escape(shown)
         } else {
             shown.to_string()
         });
-        rest = &after[end + 2..];
+        rest = next;
     }
     out.push_str(rest);
     Some(out)
@@ -4337,11 +4418,10 @@ pub fn field_spans(
     let mut out = String::new();
     let mut spans = Vec::new();
     let mut rest = container.code.as_str();
-    while let Some(p) = rest.find("%<\\_FldIdx ") {
-        out.push_str(&rest[..p]);
-        let after = &rest[p + 11..];
-        let end = after.find(">%")?;
-        let idx: usize = after[..end].trim().parse().ok()?;
+    while let Some((before, after)) = rest.split_once("%<\\_FldIdx ") {
+        out.push_str(before);
+        let (idx, next) = after.split_once(">%")?;
+        let idx: usize = idx.trim().parse().ok()?;
         let value = shown.get(idx)?;
         let start = out.len();
         out.push_str(&if mtext {
@@ -4350,7 +4430,7 @@ pub fn field_spans(
             value.clone()
         });
         spans.push(start..out.len());
-        rest = &after[end + 2..];
+        rest = next;
     }
     out.push_str(rest);
     (out == text).then_some(spans)
@@ -4501,7 +4581,7 @@ fn hyperlink_xdata(code: &str) -> Option<crate::xdata::ExtendedData> {
         .1
         .trim_start()
         .strip_prefix('"')?;
-    let target = &rest[..rest.find('"')?];
+    let (target, _) = rest.split_once('"')?;
     let (url, rest) = target.split_once('#').unwrap_or((target, ""));
     let (location, rest) = rest.split_once('#').unwrap_or(("", rest));
     let (text, flags) = rest.rsplit_once('#').unwrap_or((rest, "0"));
@@ -4569,7 +4649,7 @@ mod tests {
             "2001/12/13"
         );
         assert_eq!(num_str(5.0), "5");
-        assert_eq!(rtos(3.14159, Some(2)), "3.14");
+        assert_eq!(rtos(1.23456, Some(2)), "1.23");
     }
 
     #[test]

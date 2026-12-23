@@ -10,7 +10,7 @@ use acadrust::{CadDocument, DwgReader, DxfReader, Handle, Vector3};
 pub type ValidationResult<T> = Result<T, Box<dyn Error>>;
 pub type ConstraintGroups = BTreeMap<Handle, Assoc2dConstraintGroup>;
 
-#[allow(dead_code)] // Used by the optional command-line validator.
+#[cfg_attr(test, expect(dead_code, reason = "used by the command-line validator example, not by the test"))]
 pub fn read_strict(path: &Path) -> ValidationResult<CadDocument> {
     let document = if path
         .extension()
@@ -34,11 +34,12 @@ pub fn read_strict(path: &Path) -> ValidationResult<CadDocument> {
 
 pub fn constraint_groups(document: &CadDocument) -> ValidationResult<ConstraintGroups> {
     let mut groups = BTreeMap::new();
+    #[expect(clippy::iter_over_hash_type, reason = "fills a sorted map; any bad group fails the validation")]
     for (handle, object) in &document.objects {
         match object {
             ObjectType::Associative(value) => {
                 if let AssociativeData::ConstraintGroup(group) = &value.data {
-                    groups.insert(*handle, group.clone());
+                    groups.insert(*handle, (**group).clone());
                 } else if value
                     .cpp_class_name
                     .eq_ignore_ascii_case("AcDbAssoc2dConstraintGroup")
@@ -74,7 +75,8 @@ pub fn class_counts(groups: &ConstraintGroups) -> BTreeMap<String, usize> {
     counts
 }
 
-#[allow(dead_code)] // Shared with the command-line validator, not the integration test.
+#[cfg_attr(test, expect(dead_code, reason = "used by the command-line validator example, not by the test"))]
+#[cfg_attr(not(test), expect(clippy::print_stdout, clippy::print_stderr, reason = "the command-line validator prints its summary"))]
 pub fn print_summary(path: &Path, document: &CadDocument) -> ValidationResult<()> {
     let groups = constraint_groups(document)?;
     println!(
@@ -342,6 +344,7 @@ pub fn disable_record_passthrough(document: &mut CadDocument) {
     }
     // Associative objects also have an equality-based source-record cache.
     // This storage-only marker invalidates it without changing graph data.
+    #[expect(clippy::iter_over_hash_type, reason = "each value is changed on its own")]
     for object in document.objects.values_mut() {
         if let ObjectType::Associative(object) = object {
             object.source_version = None;

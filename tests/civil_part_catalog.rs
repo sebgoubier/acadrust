@@ -118,7 +118,7 @@ fn the_fixture_gate_row_resolves_to_the_table_digits() {
     assert_eq!(r.value("BdyD1").unwrap(), Value::Number(18.0));
     // The choices column carries no per-row pick: the replayed value is
     // matched against the column's choices.
-    assert!(r.value("ACMan").is_err());
+    r.value("ACMan").unwrap_err();
     assert!(r.choices("ACMan").unwrap().iter().any(|v| v.number() == Some(0.013)));
     // The identity constants and the size name.
     assert_eq!(r.value("PrtNm").unwrap(), Value::Text("TestRoundConcretePipe".into()));
@@ -127,7 +127,7 @@ fn the_fixture_gate_row_resolves_to_the_table_digits() {
     assert_eq!(r.size_name().unwrap(), "18 inch Test Pipe");
     // Context lookups carry the field's unit story.
     assert_eq!(table.column_by_context("PipeInnerDiameter").unwrap().unit, "inch");
-    std::fs::remove_dir_all(dir).ok();
+    _ = std::fs::remove_dir_all(dir);
 }
 
 /// One corpus part-size identity: the in-DWG snapshot's family, size name
@@ -176,11 +176,15 @@ const IDENTITIES: &[Identity] = &[
 ];
 
 /// A definition's replayed field agrees with a row when it equals the
-/// row's cell — or, for a choices column (no per-row pick in a keyed
-/// table), one of the column's choices.
-fn agrees(r: &Row, column: &str, value: f64) -> bool {
-    r.value(column).map(|v| v.number() == Some(value)).unwrap_or(false)
-        || r.choices(column).is_some_and(|ch| ch.iter().any(|v| v.number() == Some(value)))
+/// row's own cell or pick. Only a row with no value there (a keyed
+/// table's choices column) falls back to the column's choices; a
+/// cross-product row's pick is its value, so rows differing only in a
+/// pick the size name does not show stay apart.
+fn agrees(r: &Row<'_>, column: &str, value: f64) -> bool {
+    match r.value(column) {
+        Ok(v) => v.number() == Some(value),
+        Err(_) => r.choices(column).is_some_and(|ch| ch.iter().any(|v| v.number() == Some(value))),
+    }
 }
 
 /// The families holding a row that agrees with an identity on its fields

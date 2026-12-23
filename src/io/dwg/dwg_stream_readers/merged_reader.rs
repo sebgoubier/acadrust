@@ -422,16 +422,8 @@ impl DwgMergedReader {
             Color::from_rgb(bytes[2], bytes[1], bytes[0])
         };
         let flags = self.main.read_byte();
-        let color_name = if (flags & 1) != 0 {
-            Some(self.read_variable_text())
-        } else {
-            None
-        };
-        let book_name = if (flags & 2) != 0 {
-            Some(self.read_variable_text())
-        } else {
-            None
-        };
+        let color_name = ((flags & 1) != 0).then(|| self.read_variable_text());
+        let book_name = ((flags & 2) != 0).then(|| self.read_variable_text());
         (color, color_name, book_name)
     }
     /// Read a CMTC color.  TABLESTYLE stores the full R2004 CMC payload
@@ -451,10 +443,10 @@ impl DwgMergedReader {
         };
         let flags = self.main.read_byte();
         if (flags & 1) != 0 {
-            let _ = self.read_variable_text();
+            self.read_variable_text();
         }
         if (flags & 2) != 0 {
-            let _ = self.read_variable_text();
+            self.read_variable_text();
         }
         color
     }
@@ -632,12 +624,49 @@ impl DwgMergedReader {
         }
     }
 
+    /// [`Self::read_handle_reference`] with the form the record's bytes used
+    /// (see [`crate::io::dwg::dwg_reference_type::HandleRefForm`]).
+    pub fn read_handle_reference_formed(
+        &mut self,
+        ref_handle: u64,
+    ) -> (
+        u64,
+        crate::io::dwg::dwg_reference_type::DwgReferenceType,
+        Option<crate::io::dwg::dwg_reference_type::HandleRefForm>,
+    ) {
+        match &mut self.handle {
+            Some(handle_reader) => {
+                let mut ref_type = crate::io::dwg::dwg_reference_type::DwgReferenceType::Undefined;
+                let (h, form) =
+                    handle_reader.read_handle_reference_formed(ref_handle, &mut ref_type);
+                (h, ref_type, form)
+            }
+            None => {
+                let mut ref_type = crate::io::dwg::dwg_reference_type::DwgReferenceType::Undefined;
+                let (h, form) = self.main.read_handle_reference_formed(ref_handle, &mut ref_type);
+                (h, ref_type, form)
+            }
+        }
+    }
+
     /// Read a handle reference using the current object's handle as the base
     /// and return both the resolved handle and its ownership/pointer kind.
     pub fn read_typed_handle(
         &mut self,
     ) -> (u64, crate::io::dwg::dwg_reference_type::DwgReferenceType) {
         self.read_handle_reference(self.ref_handle)
+    }
+
+    /// [`Self::read_typed_handle`] with the form the record's bytes used
+    /// (see [`crate::io::dwg::dwg_reference_type::HandleRefForm`]).
+    pub fn read_typed_handle_formed(
+        &mut self,
+    ) -> (
+        u64,
+        crate::io::dwg::dwg_reference_type::DwgReferenceType,
+        Option<crate::io::dwg::dwg_reference_type::HandleRefForm>,
+    ) {
+        self.read_handle_reference_formed(self.ref_handle)
     }
 
     // ════════════════════════════════════════════════════════════════════════
@@ -716,7 +745,7 @@ mod tests {
         let version = DxfVersion::AC1015;
         let mut main_writer = DwgBitWriter::new(dwg, version);
         main_writer.write_bit_short(42);
-        main_writer.write_bit_double(3.14);
+        main_writer.write_bit_double(1.23);
         main_writer.write_variable_text("hello");
 
         // Create handle stream
@@ -732,7 +761,7 @@ mod tests {
         let mut reader = DwgMergedReader::from_readers(main, None, Some(handle), version);
 
         assert_eq!(reader.read_bit_short(), 42);
-        assert!((reader.read_bit_double() - 3.14).abs() < 1e-10);
+        assert!((reader.read_bit_double() - 1.23).abs() < 1e-10);
         assert_eq!(reader.read_variable_text(), "hello");
 
         let h = reader.read_handle();

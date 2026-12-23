@@ -34,6 +34,19 @@
 //! | AC1027      | R2013   | Paged + LZ77 |
 //! | AC1032      | R2018   | Paged + LZ77 |
 
+/// `eprintln!` for the diagnostics an environment variable asks for: the
+/// timings of `PERF` and the record counts of `ACADRUST_RAW_ALL`.
+macro_rules! diagnostic {
+    ($($arg:tt)*) => {
+        $crate::io::dwg::print_diagnostic(format_args!($($arg)*))
+    };
+}
+
+#[expect(clippy::print_stderr, reason = "only what an environment variable asks for")]
+fn print_diagnostic(line: std::fmt::Arguments<'_>) {
+    eprintln!("{line}");
+}
+
 /// Text from a caught decoder panic, for diagnostics instead of an unwind.
 pub(crate) fn unwind_message(payload: &(dyn std::any::Any + Send)) -> String {
     payload
@@ -77,6 +90,7 @@ pub mod eed_codec;
 pub(crate) mod embedded_entity;
 pub(crate) mod file_dependencies;
 pub mod file_headers;
+pub mod filer_record;
 pub(crate) mod legacy_viewport;
 mod mesh_budget;
 mod parallel;
@@ -95,13 +109,14 @@ pub use dwg_version::DwgVersion;
 pub use dwg_writer::{DwgWriteDiagnostic, DwgWriter};
 pub use mesh_budget::MeshFaceBudget;
 
-pub(crate) fn sab_fingerprint<'a>(
-    entries: impl IntoIterator<Item = (crate::Handle, &'a [u8])>,
+pub(crate) fn sab_fingerprint<B: AsRef<[u8]>>(
+    entries: impl IntoIterator<Item = (crate::Handle, B)>,
 ) -> Vec<(u64, usize, u64)> {
     use std::hash::{Hash, Hasher};
 
     let mut fingerprint = Vec::new();
     for (handle, bytes) in entries {
+        let bytes = bytes.as_ref();
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         bytes.hash(&mut hasher);
         fingerprint.push((handle.value(), bytes.len(), hasher.finish()));

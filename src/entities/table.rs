@@ -876,6 +876,27 @@ impl CellStyle {
         self.override_flags | self.property_override_bits()
     }
 
+    /// Whether the override word is in legacy bits: marked so by a reader,
+    /// or set by hand with border bits for edges that hold a border without
+    /// applying it, which a style in R2010+ bits never does.
+    pub(crate) fn has_legacy_word(&self) -> bool {
+        let none = CellBorder::default();
+        self.legacy_override_bits
+            || [
+                (CellEdgeFlags::TOP, &self.top_border),
+                (CellEdgeFlags::RIGHT, &self.right_border),
+                (CellEdgeFlags::BOTTOM, &self.bottom_border),
+                (CellEdgeFlags::LEFT, &self.left_border),
+            ]
+            .into_iter()
+            .enumerate()
+            .any(|(i, (edge, border))| {
+                self.override_flags & (0x4440 << i) != 0
+                    && !self.applied_border_edges.contains(edge)
+                    && *border != none
+            })
+    }
+
     pub fn overridden(&self) -> CellStylePropertyFlags {
         if self.legacy_override_bits {
             self.property_flags
@@ -2255,12 +2276,14 @@ impl Table {
 
     /// Gets a cell at the given position.
     pub fn cell(&self, row: usize, col: usize) -> Option<&TableCell> {
-        self.rows.get(row).and_then(|r| r.cells.get(col))
+        let r = self.rows.get(row)?;
+        r.cells.get(col)
     }
 
     /// Gets a mutable cell at the given position.
     pub fn cell_mut(&mut self, row: usize, col: usize) -> Option<&mut TableCell> {
-        self.rows.get_mut(row).and_then(|r| r.cells.get_mut(col))
+        let r = self.rows.get_mut(row)?;
+        r.cells.get_mut(col)
     }
 
     /// Sets the text content of a cell.
@@ -2386,7 +2409,7 @@ impl Table {
 
     /// Removes a row.
     pub fn remove_row(&mut self, index: usize) -> Option<TableRow> {
-        if index < self.rows.len() {
+        (index < self.rows.len()).then(|| {
             let ranges = self
                 .canonical_merged_ranges()
                 .into_iter()
@@ -2417,15 +2440,13 @@ impl Table {
                 true
             });
             self.set_merged_ranges(ranges);
-            Some(removed)
-        } else {
-            None
-        }
+            removed
+        })
     }
 
     /// Removes a column.
     pub fn remove_column(&mut self, index: usize) -> Option<TableColumn> {
-        if index < self.columns.len() {
+        (index < self.columns.len()).then(|| {
             let ranges = self
                 .canonical_merged_ranges()
                 .into_iter()
@@ -2449,10 +2470,8 @@ impl Table {
                 }
             }
             self.set_merged_ranges(ranges);
-            Some(col)
-        } else {
-            None
-        }
+            col
+        })
     }
 
     /// Merges cells in the given range.
@@ -2517,11 +2536,11 @@ impl Default for Table {
 }
 
 impl Entity for Table {
-    fn common(&self) -> &super::EntityCommon {
+    fn common(&self) -> &EntityCommon {
         &self.common
     }
 
-    fn common_mut(&mut self) -> &mut super::EntityCommon {
+    fn common_mut(&mut self) -> &mut EntityCommon {
         &mut self.common
     }
 

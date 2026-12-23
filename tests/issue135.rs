@@ -23,7 +23,7 @@ fn document_with_geom_dependency(version: DxfVersion) -> CadDocument {
             owner,
             dxf_name: "ASSOCGEOMDEPENDENCY".to_string(),
             cpp_class_name: "AcDbAssocGeomDependency".to_string(),
-            data: AssociativeData::GeomDependency(AssocGeomDependency {
+            data: AssociativeData::GeomDependency(Box::new(AssocGeomDependency {
                 dependency: AssocDependency {
                     name: Some("dependency".to_string()),
                     ..Default::default()
@@ -34,7 +34,7 @@ fn document_with_geom_dependency(version: DxfVersion) -> CadDocument {
                     ..Default::default()
                 },
                 ..Default::default()
-            }),
+            })),
             ..Default::default()
         }),
     );
@@ -45,7 +45,7 @@ fn read_geom_dependency(bytes: Vec<u8>) -> AssocGeomDependency {
     let document = DwgReader::from_stream(Cursor::new(bytes))
         .read()
         .expect("DWG should read without a truncated persistent subentity id");
-    document
+    *(document
         .objects
         .values()
         .find_map(|object| match object {
@@ -55,7 +55,7 @@ fn read_geom_dependency(bytes: Vec<u8>) -> AssocGeomDependency {
             }) => Some(value.clone()),
             _ => None,
         })
-        .expect("geometry dependency should remain typed")
+        .expect("geometry dependency should remain typed"))
 }
 
 #[test]
@@ -71,7 +71,7 @@ fn r2010_geom_dependency_uses_the_text_stream_for_its_class_name() {
             data: AssociativeData::GeomDependency(value),
             ..
         }) => value.clone(),
-        _ => unreachable!(),
+        _ => panic!("expected a constraint group"),
     };
 
     let actual = read_geom_dependency(DwgWriter::write_to_vec(&source).unwrap());
@@ -140,5 +140,5 @@ fn truncated_r2010_persistent_subent_keeps_the_typed_dependency() {
     assert_eq!(value.dependency.status, 0);
     assert!(value.persistent_subent.class_name.is_empty());
     assert!(value.persistent_subent.dependent_on_compound_object);
-    assert!(reader.check_error().is_ok());
+    reader.check_error().unwrap();
 }

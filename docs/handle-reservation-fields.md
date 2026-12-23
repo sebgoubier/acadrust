@@ -7,6 +7,8 @@ single local shape check.
 
 I = assigned identity; P = protected reference, including dangling; S = typed scalar/geometry; X = refuse active backing. Root/private-map protocols are described in [the contract](handle-reservation.md). A newly added field or variant must be classified and tested before positive coverage is extended.
 
+A `reactors` slot is a `Vec<Handle>` on the typed record itself (for example `Dictionary.reactors` and `Layout.reactors` in `src/objects/mod.rs`), holding the handles of the objects attached to notify it of changes; these are the `{ACAD_REACTORS}` references, read from and written back to DXF group code 330 under that marker. Callers populate it when they bind a record to the objects that must be notified, and the document keeps an equivalent `reactors_by_handle` map so the links survive edits; the census treats each held handle as a protected reference, matching the other typed handle lists.
+
 | Struct | Owning module | Declared handle slots |
 | --- | --- | --- |
 | AppId | `src/tables/appid.rs` | `handle` I |
@@ -92,12 +94,14 @@ I = assigned identity; P = protected reference, including dangling; S = typed sc
 | PolylineFlags | `src/entities/polyline.rs` | No direct handle slots; nested payloads are classified separately |
 | ProxyObjectReference | `src/objects/semantic_property.rs` | `handle` I |
 | R12EntityMetadata | `src/entities/mod.rs` | No direct handle slots; nested payloads are classified separately |
+| Ray | `src/entities/ray.rs` | No direct handle slots; nested payloads are classified separately |
 | RowCellStyle | `src/objects/table_style.rs` | `text_style_handle` P |
 | Scale | `src/objects/scale.rs` | `handle` I, `owner_handle` P |
 | Seqend | `src/entities/seqend.rs` | No direct handle slots; nested payloads are classified separately |
 | Solid | `src/entities/solid.rs` | No direct handle slots; nested payloads are classified separately |
 | SortEntitiesTable | `src/objects/sort_entities_table.rs` | `handle` I, `owner_handle` P, `block_owner_handle` P |
 | SortEntsEntry | `src/objects/sort_entities_table.rs` | `entity_handle` P, `sort_handle` S (rank) |
+| Spline | `src/entities/spline.rs` | No direct handle slots; nested payloads are classified separately |
 | SplineEdge | `src/entities/hatch.rs` | No direct handle slots; nested payloads are classified separately |
 | TableCellBorder | `src/objects/table_style.rs` | No direct handle slots; nested payloads are classified separately |
 | TableCellStyleData | `src/objects/table_style.rs` | No direct handle slots; nested payloads are classified separately |
@@ -117,6 +121,7 @@ I = assigned identity; P = protected reference, including dangling; S = typed sc
 | Viewport | `src/entities/viewport.rs` | `frozen_layers` P, `clip_boundary_handle` P, `ucs_handle` P, `base_ucs_handle` P, `background_handle` P, `shade_plot_handle` P, `visual_style_handle` P, `sun_handle` P |
 | ViewportStatusFlags | `src/entities/viewport.rs` | No direct handle slots; nested payloads are classified separately |
 | VxTableRecord | `src/tables/vx.rs` | `handle` I, `xref_handle` P, `viewport` P, `previous_entry` P |
+| XLine | `src/entities/xline.rs` | No direct handle slots; nested payloads are classified separately |
 | XRecord | `src/objects/xrecord.rs` | `handle` I, `owner` P, `reactors` P, `xdictionary_handle` P |
 | XRecordEntry | `src/objects/xrecord.rs` | No direct handle slots; nested payloads are classified separately |
 
@@ -127,3 +132,10 @@ Tests live in `document::handle_reservation`, `document::handle_usage`, owning-m
 `HeaderVariables.legacy` is typed drafting/view/unit data, with an exhaustive scalar shape guard in `src/document/legacy_header.rs`; it is distinct from the refused `r12_header_raw` backing.
 
 Upstream model audit: signed AttributeDefinition/AttributeEntity.thickness is scalar; Map Object Data remains outside scope through the ClassObject refusal. Seeded private maps retain their complete key/value traversal.
+
+Valid typed multiline ATTDEF/ATTRIB carriers are inspectable when the multiline
+flag and embedded MTEXT agree. The embedded MTEXT is inline data rather than a
+separate document record: its non-null common handle and every common reference
+are protected, and its text uses the same field-expression refusal as ordinary
+MTEXT. Missing/inconsistent multiline backing, raw common data and field-bearing
+text (including single_line_value) remain refusals before allocator mutation.

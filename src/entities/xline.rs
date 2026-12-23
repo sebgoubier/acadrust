@@ -151,11 +151,7 @@ impl XLine {
         let p2 = other.point_at(t2);
 
         // Check if the points are close enough (lines might be skew in 3D)
-        if p1.distance(&p2) <= tolerance {
-            Some(p1)
-        } else {
-            None
-        }
+        (p1.distance(&p2) <= tolerance).then_some(p1)
     }
 
     /// Set the direction vector (will be normalized)
@@ -183,11 +179,11 @@ impl Default for XLine {
 }
 
 impl Entity for XLine {
-    fn common(&self) -> &super::EntityCommon {
+    fn common(&self) -> &EntityCommon {
         &self.common
     }
 
-    fn common_mut(&mut self) -> &mut super::EntityCommon {
+    fn common_mut(&mut self) -> &mut EntityCommon {
         &mut self.common
     }
 

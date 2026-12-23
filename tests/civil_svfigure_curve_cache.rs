@@ -21,6 +21,8 @@
 //!   (Survey-2B/3/5A: 85 each; Survey-4D/5B: 8 each), and no other
 //!   class-739 record of the survey drawings reads as a figure cache.
 
+#![expect(clippy::string_slice, reason = "a test that cuts a character fails, as an index or an unwrap does")]
+
 use acadrust::classes::arch::ArchObject;
 use acadrust::classes::civil::SvFigureCurveCache;
 use acadrust::entities::{EntityType, ExtendedEntityData};
@@ -228,6 +230,7 @@ fn corpus_class739_census() {
         }
         let figure_handles: Vec<u64> = figures.iter().map(|(h, _)| *h).collect();
         let (mut class739, mut got_decoded_linked) = (0usize, 0usize);
+        #[expect(clippy::iter_over_hash_type, reason = "each entry is checked on its own")]
         for o in doc.objects.values() {
             let acadrust::objects::ObjectType::Arch(a) = o else { continue };
             if !a.dxf_name.eq_ignore_ascii_case("AECC_FEATURE_STYLE") {

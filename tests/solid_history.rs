@@ -8,21 +8,21 @@ use acadrust::{CadDocument, DwgReader, DwgWriter, DxfReader, DxfWriter};
 use std::io::Cursor;
 
 fn box_step(step_id: i32) -> SolidHistoryOperation {
-    SolidHistoryOperation::Box(SolidHistoryBox {
+    SolidHistoryOperation::Box(Box::new(SolidHistoryBox {
         base: SolidHistoryNodeBase::new(step_id),
         length: 2.0,
         width: 3.0,
         height: 4.0,
         ..SolidHistoryBox::default()
-    })
+    }))
 }
 
 fn fillet_step() -> SolidHistoryOperation {
-    SolidHistoryOperation::Fillet(SolidHistoryFillet {
+    SolidHistoryOperation::Fillet(Box::new(SolidHistoryFillet {
         base: SolidHistoryNodeBase::new(0),
         radii: vec![0.25],
         ..SolidHistoryFillet::default()
-    })
+    }))
 }
 
 #[test]
@@ -117,11 +117,11 @@ fn binary_brep_history_survives_r2018_dwg_roundtrip() {
     )
     .unwrap();
     let sab = acadrust::SabWriter::write(&sat);
-    let operation = SolidHistoryOperation::Brep(SolidHistoryBrep {
+    let operation = SolidHistoryOperation::Brep(Box::new(SolidHistoryBrep {
         base: SolidHistoryNodeBase::new(1),
         acis_data: acadrust::entities::AcisData::from_sab(sab.clone()),
         ..SolidHistoryBrep::default()
-    });
+    }));
     let mut document = CadDocument::with_version(DxfVersion::AC1032);
     let entity = document
         .add_entity(EntityType::Solid3D(Solid3D::new()))
@@ -157,7 +157,7 @@ fn a_boolean_keeps_both_solids_histories_through_dwg() {
     assert!(document.solid_history_graph(tool).is_none());
 
     let bytes = DwgWriter::write_to_vec(&document).unwrap();
-    let roundtrip = DwgReader::from_stream(Cursor::new(bytes)).read().unwrap();
+    let mut roundtrip = DwgReader::from_stream(Cursor::new(bytes)).read().unwrap();
     let tree = roundtrip.solid_history_tree(base).unwrap();
     let SolidHistoryOperation::Boolean(boolean) = &tree.operation else {
         panic!("the active step is not the boolean: {:?}", tree.operation);
@@ -203,7 +203,6 @@ fn a_boolean_keeps_both_solids_histories_through_dwg() {
     if let SolidHistoryOperation::Box(value) = &mut replacement {
         value.length = 9.0;
     }
-    let mut roundtrip = roundtrip;
     roundtrip
         .update_solid_history_step(base, replacement)
         .unwrap();

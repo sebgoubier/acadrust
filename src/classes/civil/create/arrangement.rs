@@ -69,6 +69,11 @@ pub(super) struct Face {
 }
 
 impl Face {
+    /// The face's area (its boundary loops, arcs flattened).
+    pub(super) fn area(&self) -> f64 {
+        loop_area_abs(&self.loops)
+    }
+
     /// The face's boundary as closed vertex rings (one per loop, each
     /// ring's first point repeated at the end; arcs come flattened),
     /// counterclockwise — the direction the record's topology reads back
@@ -104,13 +109,42 @@ pub(super) struct Arrangement {
     pub faces: Vec<Face>,
     pub face_ids: Vec<i32>,
     pub next_face: i32,
-    /// Each node's half-edges in angle order (the nodes they lead to), and
-    /// each half-edge's face (on its right).
+    /// Each node's half-edges in angle order (the nodes they lead to, a
+    /// stretch two members share once for each), and each half-edge's
+    /// face (on its right).
     pub outgoing: Vec<Vec<i32>>,
+    /// Each node's segments, a shared stretch once.
+    pub degree: Vec<usize>,
     pub halves: Vec<((i32, i32), i32)>,
 }
 
-type Half = (usize, usize);
+/// A half-edge: its start node, its end node and the bulge of its segment
+/// in that direction. Two pieces between the same nodes (a line crossing
+/// an arc twice) are told apart by their bulges.
+#[derive(Clone, Copy, Debug)]
+struct Half(usize, usize, f64);
+
+impl PartialEq for Half {
+    fn eq(&self, other: &Half) -> bool {
+        self.0 == other.0 && self.1 == other.1 && same_bulge(self.2, other.2)
+    }
+}
+
+impl Half {
+    fn twin(self) -> Half {
+        Half(self.1, self.0, -self.2)
+    }
+}
+
+/// Two bulges of one piece, computed along different splits.
+fn same_bulge(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-9 * (1.0 + a.abs().max(b.abs()))
+}
+
+/// Segment `(a, b, g)` runs as `h` or as its twin.
+fn is_segment(seg: (usize, usize, f64), h: Half) -> bool {
+    Half(seg.0, seg.1, seg.2) == h || Half(seg.1, seg.0, -seg.2) == h
+}
 
 #[derive(Clone, Copy)]
 enum Entry {
@@ -163,7 +197,11 @@ fn segment_count(e: &EdgeState) -> usize {
 }
 
 fn near(a: Vector2, b: Vector2) -> bool {
-    (a - b).length() <= 1e-8 * (1.0 + a.x.abs().max(a.y.abs()))
+    // A survey translation can add rounding error, but must not increase the
+    // geometric join distance enough to merge separately authored points.
+    let magnitude = a.x.abs().max(a.y.abs()).max(b.x.abs()).max(b.y.abs());
+    let roundoff = 8.0 * f64::EPSILON * magnitude;
+    (a - b).length() <= 1e-8 + roundoff
 }
 
 impl State {
@@ -172,7 +210,7 @@ impl State {
     fn segments(&self) -> Vec<(usize, usize, f64)> {
         let mut out: Vec<(usize, usize, f64)> = Vec::new();
         for (_, (a, b, g)) in self.member_segments() {
-            if !out.iter().any(|&(x, y, _)| (x, y) == (a, b) || (x, y) == (b, a)) {
+            if !out.iter().any(|&x| is_segment(x, Half(a, b, g))) {
                 out.push((a, b, g));
             }
         }
@@ -201,15 +239,15 @@ impl State {
         (d.y.atan2(d.x) - 2.0 * bulge.atan() + 1e-9 * curvature.atan()).rem_euclid(TAU)
     }
 
-    /// The half-edges leaving `node`, sorted by angle: (to, angle).
-    fn outgoing(&self, segments: &[(usize, usize, f64)], node: usize) -> Vec<(usize, f64)> {
-        let mut out: Vec<(usize, f64)> = Vec::new();
+    /// The half-edges leaving `node`, sorted by angle: (half, angle).
+    fn outgoing(&self, segments: &[(usize, usize, f64)], node: usize) -> Vec<(Half, f64)> {
+        let mut out: Vec<(Half, f64)> = Vec::new();
         for &(a, b, g) in segments {
             if a == node {
-                out.push((b, self.angle(a, b, g)));
+                out.push((Half(a, b, g), self.angle(a, b, g)));
             }
             if b == node {
-                out.push((a, self.angle(b, a, -g)));
+                out.push((Half(b, a, -g), self.angle(b, a, -g)));
             }
         }
         out.sort_by(|x, y| x.1.total_cmp(&y.1));
@@ -218,8 +256,8 @@ impl State {
 
     fn next(&self, segments: &[(usize, usize, f64)], h: Half) -> Half {
         let out = self.outgoing(segments, h.1);
-        let r = out.iter().position(|o| o.0 == h.0).unwrap_or(0);
-        (h.1, out[(r + 1) % out.len()].0)
+        let r = out.iter().position(|o| o.0 == h.twin()).unwrap_or(0);
+        out[(r + 1) % out.len()].0
     }
 
     fn cycle(&self, segments: &[(usize, usize, f64)], h: Half) -> Vec<Half> {
@@ -233,14 +271,14 @@ impl State {
     }
 
     /// A cycle's outline with its arcs divided.
-    fn outline(&self, segments: &[(usize, usize, f64)], cycle: &[Half]) -> Vec<(Vector2, Vector2)> {
-        face_loops(self, segments, &[cycle.to_vec()]).pop().unwrap_or_default()
+    fn outline(&self, cycle: &[Half]) -> Vec<(Vector2, Vector2)> {
+        face_loops(self, &[cycle.to_vec()]).pop().unwrap_or_default()
     }
 
     /// Twice the signed area a cycle encloses (arcs included): negative
     /// for the outline of a bounded face.
-    fn area(&self, segments: &[(usize, usize, f64)], cycle: &[Half]) -> f64 {
-        loop_area(&self.outline(segments, cycle))
+    fn area(&self, cycle: &[Half]) -> f64 {
+        loop_area(&self.outline(cycle))
     }
 
     /// The face whose loop holds `h`.
@@ -256,7 +294,7 @@ impl State {
         for (i, f) in self.faces.iter().enumerate() {
             for e in &f.entries {
                 let cycle = self.cycle(segments, e.half());
-                let pieces = self.outline(segments, &cycle);
+                let pieces = self.outline(&cycle);
                 let area = loop_area(&pieces);
                 if area >= 0.0 {
                     continue;
@@ -274,7 +312,7 @@ impl State {
     fn wedge(&self, segments: &[(usize, usize, f64)], node: usize, angle: f64) -> Option<usize> {
         let out = self.outgoing(segments, node);
         let w = out.iter().find(|o| o.1 > angle).or(out.first())?;
-        self.face_of(segments, (node, w.0))
+        self.face_of(segments, w.0)
     }
 }
 
@@ -431,11 +469,35 @@ fn param(a: Vector2, b: Vector2, x: Vector2) -> f64 {
     (x - a).dot(&d) / d.dot(&d)
 }
 
-/// Builds the arrangement of `members` in order. Only straight segments
-/// may meet; a member must not cross itself or run along another.
-pub(super) fn build(members: &[Input]) -> Result<Arrangement, &'static str> {
+/// Builds the arrangement of `members` in order; a member must not cross
+/// itself or run along another.
+pub(super) fn build(members: &[Input<'_>]) -> Result<Arrangement, &'static str> {
+    build_keeping(members, &[], &[])
+}
+
+/// [`build`], the last member's splits of the faces `keep` names (index,
+/// point) leaving each face's id with the part through the point, the
+/// other part taking the next id each time (measured: a face split four
+/// times by a line drawn down past its lowest corner's part: the parts
+/// cut off before take 60 to 62, the last 63).
+///
+/// `read`: the faces' entries as the record holds them before the last
+/// member (index, entries as (node index, half-edge index)), which it
+/// splits by in place of those the earlier members' replay gives.
+pub(super) fn build_keeping(members: &[Input<'_>], keep: &[(usize, Vector2)], read: &[(usize, Vec<(usize, usize)>)]) -> Result<Arrangement, &'static str> {
     let mut s = State { nodes: Vec::new(), edges: Vec::new(), faces: Vec::new(), next_face: 1 };
-    for m in members {
+    for (mi, m) in members.iter().enumerate() {
+        if mi + 1 == members.len() && !read.is_empty() {
+            let runs: Vec<(usize, usize, f64)> = s.member_segments().iter().map(|x| x.1).collect();
+            for (f, entries) in read {
+                let halves: Option<Vec<Half>> = entries.iter().map(|&(n, k)| s.outgoing(&runs, n).get(k).map(|o| o.0)).collect();
+                if let (Some(face), Some(halves)) = (s.faces.get_mut(*f), halves) {
+                    if face.entries.len() == halves.len() {
+                        face.entries = halves.into_iter().map(Entry::Live).collect();
+                    }
+                }
+            }
+        }
         let old_faces = s.faces.len();
         let old_nodes = s.nodes.len();
         let crossed_segments = s.member_segments();
@@ -459,7 +521,8 @@ pub(super) fn build(members: &[Input]) -> Result<Arrangement, &'static str> {
         // Where the member meets the earlier segments.
         let segs = if m.closed { n } else { n - 1 };
         let mut on_new: Vec<Vec<(f64, usize)>> = vec![Vec::new(); segs];
-        let mut on_old: Vec<(usize, usize, f64, usize)> = Vec::new();
+        // (from, to, bulge, parameter, node): a node on an earlier segment.
+        let mut on_old: Vec<(usize, usize, f64, f64, usize)> = Vec::new();
         let mut crossings: Vec<(usize, usize, f64, Vector2)> = Vec::new();
         for i in 0..segs {
             let piece = Piece { p: m.path[i].0, q: m.path[(i + 1) % n].0, g: m.path[i].1.unwrap_or(0.0) };
@@ -474,7 +537,7 @@ pub(super) fn build(members: &[Input]) -> Result<Arrangement, &'static str> {
                         (false, true) => {
                             // An own point on an earlier segment.
                             let node = own[if t < 0.5 { i } else { (i + 1) % n }];
-                            on_old.push((a, b, u, node));
+                            on_old.push((a, b, g, u, node));
                         }
                         (true, false) => {
                             let node = if u < 0.5 { a } else { b };
@@ -491,14 +554,27 @@ pub(super) fn build(members: &[Input]) -> Result<Arrangement, &'static str> {
         // the new member's order (FX04: a feature line crossing a later
         // one first gives the earlier one's crossing the lower id).
         crossings.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.total_cmp(&b.2)));
+        // Earlier nodes the segment passes are points of the new member at
+        // their own elevations (measured: a line drawn from (1030, 185) at 0
+        // along an earlier line from its point (1030, 130) at 10 takes 2.740
+        // where it crosses another at (1030, 169.928)).
+        let passed = on_new.clone();
         let mut placed: Vec<(Vector2, usize)> = Vec::new();
         for &(_, i, t, x) in &crossings {
             let node = match placed.iter().find(|p| near(p.0, x)) {
                 Some(p) => p.1,
                 None => {
                     // A crossing takes the new member's elevation there.
-                    let (z0, z1) = (m.elevations[i], m.elevations[(i + 1) % n]);
-                    s.nodes.push((x, z0 + (z1 - z0) * t));
+                    let mut lo = (0.0, m.elevations[i]);
+                    let mut hi = (1.0, m.elevations[(i + 1) % n]);
+                    for &(u, k) in &passed[i] {
+                        if u < t && u > lo.0 {
+                            lo = (u, s.nodes[k].1);
+                        } else if u > t && u < hi.0 {
+                            hi = (u, s.nodes[k].1);
+                        }
+                    }
+                    s.nodes.push((x, lo.1 + (hi.1 - lo.1) * (t - lo.0) / (hi.0 - lo.0)));
                     placed.push((x, s.nodes.len() - 1));
                     s.nodes.len() - 1
                 }
@@ -513,8 +589,38 @@ pub(super) fn build(members: &[Input]) -> Result<Arrangement, &'static str> {
                 if a != node && b != node {
                     let old = Piece { p: s.nodes[a].0, q: s.nodes[b].0, g };
                     if let Some(u) = old.param_of(x) {
-                        if u > 1e-9 && u < 1.0 - 1e-9 && !on_old.iter().any(|o| o.0 == a && o.1 == b && o.3 == node) {
-                            on_old.push((a, b, u, node));
+                        if u > 1e-9 && u < 1.0 - 1e-9 && !on_old.iter().any(|o| Half(o.0, o.1, o.2) == Half(a, b, g) && o.4 == node) {
+                            on_old.push((a, b, g, u, node));
+                        }
+                    }
+                }
+            }
+        }
+        // A member crossing itself is split there too: the crossing is a
+        // node of both its segments, at the later segment's elevation
+        // (measured: a closed line whose closing segment crosses its first
+        // leg at (150, 133.333) takes 11.333 there, the closing segment's).
+        for i in 0..segs {
+            for j in i + 1..segs {
+                let pi = Piece { p: m.path[i].0, q: m.path[(i + 1) % n].0, g: m.path[i].1.unwrap_or(0.0) };
+                let pj = Piece { p: m.path[j].0, q: m.path[(j + 1) % n].0, g: m.path[j].1.unwrap_or(0.0) };
+                for (t, u, x) in meet(pi, pj)? {
+                    let tol = 1e-9;
+                    if !(t > tol && t < 1.0 - tol && u > tol && u < 1.0 - tol) {
+                        continue;
+                    }
+                    let node = match placed.iter().find(|p| near(p.0, x)) {
+                        Some(p) => p.1,
+                        None => {
+                            let (z0, z1) = (m.elevations[j], m.elevations[(j + 1) % n]);
+                            s.nodes.push((x, z0 + (z1 - z0) * u));
+                            placed.push((x, s.nodes.len() - 1));
+                            s.nodes.len() - 1
+                        }
+                    };
+                    for (k, at) in [(i, t), (j, u)] {
+                        if !on_new[k].iter().any(|v| v.1 == node) {
+                            on_new[k].push((at, node));
                         }
                     }
                 }
@@ -522,48 +628,54 @@ pub(super) fn build(members: &[Input]) -> Result<Arrangement, &'static str> {
         }
         // A node a stretch of two old edges takes once.
         {
-            let mut seen: Vec<(usize, usize, usize)> = Vec::new();
+            let mut seen: Vec<(Half, usize)> = Vec::new();
             on_old.retain(|o| {
-                let key = (o.0.min(o.1), o.0.max(o.1), o.3);
-                let fresh = !seen.contains(&key);
-                seen.push(key);
+                let h = Half(o.0, o.1, o.2);
+                let fresh = !seen.iter().any(|(x, n)| *n == o.4 && (*x == h || *x == h.twin()));
+                seen.push((h, o.4));
                 fresh
             });
         }
         // Entries the splits void take the half-edge after them.
-        let split: Vec<(usize, usize)> = {
-            let mut v: Vec<(usize, usize)> = on_old.iter().map(|o| (o.0, o.1)).collect();
-            v.sort();
-            v.dedup();
+        let is_split = |h: Half| on_old.iter().any(|o| is_segment((o.0, o.1, o.2), h));
+        // The nodes the splits put on `h`, from its start, with their
+        // parameters along it.
+        let along_at = |h: Half| -> Vec<(f64, usize)> {
+            let mut v: Vec<(f64, usize)> = on_old
+                .iter()
+                .filter_map(|o| if Half(o.0, o.1, o.2) == h { Some((o.3, o.4)) } else if Half(o.1, o.0, -o.2) == h { Some((1.0 - o.3, o.4)) } else { None })
+                .collect();
+            v.sort_by(|x, y| x.0.total_cmp(&y.0));
             v
         };
-        let is_split = |h: Half| split.iter().any(|&(a, b)| (a, b) == h || (b, a) == h);
-        // The nodes the splits put on `h`, from its start.
-        let along = |h: Half| -> Vec<usize> {
-            let mut v: Vec<(f64, usize)> = on_old.iter().filter_map(|o| if (o.0, o.1) == h { Some((o.2, o.3)) } else if (o.1, o.0) == h { Some((1.0 - o.2, o.3)) } else { None }).collect();
-            v.sort_by(|x, y| x.0.total_cmp(&y.0));
-            v.into_iter().map(|x| x.1).collect()
+        let along = |h: Half| -> Vec<usize> { along_at(h).into_iter().map(|x| x.1).collect() };
+        // The piece of `h` between the split nodes `k - 1` and `k` (the
+        // start and the end past the ends).
+        let piece = |h: Half, k: usize| -> Half {
+            let at = along_at(h);
+            let from = if k == 0 { (0.0, h.0) } else { at[k - 1] };
+            let to = at.get(k).copied().unwrap_or((1.0, h.1));
+            Half(from.1, to.1, part_bulge(h.2, from.0, to.0))
         };
-        let first_piece = |h: Half| -> Half { along(h).first().map_or(h, |&x| (h.0, x)) };
+        let first_piece = |h: Half| -> Half { if along_at(h).is_empty() { h } else { piece(h, 0) } };
         for f in 0..s.faces.len() {
             for k in 0..s.faces[f].entries.len() {
                 if let Entry::Live(h) = s.faces[f].entries[k] {
                     if is_split(h) {
                         let after = s.next(&old_segments, h);
                         let nodes = along(h);
-                        s.faces[f].entries[k] = if after != (h.1, h.0) {
+                        s.faces[f].entries[k] = if after != h.twin() {
                             Entry::Void(first_piece(after), first_piece(h))
                         } else if own.contains(&nodes[0]) {
                             // A loose end the member's own point splits
                             // keeps its first piece (PE01, PC11, PC20, PC23).
-                            Entry::Live((h.0, nodes[0]))
+                            Entry::Live(piece(h, 0))
                         } else {
                             // Else the way back, past the member's own points
                             // at its start (PA01, PC21, PC24).
                             let back = along(after);
                             let skip = back.iter().take_while(|x| own.contains(x)).count();
-                            let from = if skip == 0 { after.0 } else { back[skip - 1] };
-                            Entry::Void((from, back.get(skip).copied().unwrap_or(after.1)), first_piece(h))
+                            Entry::Void(piece(after, skip), first_piece(h))
                         };
                     }
                 }
@@ -579,7 +691,11 @@ pub(super) fn build(members: &[Input]) -> Result<Arrangement, &'static str> {
                 if i + 1 == len && !e.closed {
                     break;
                 }
-                let mut add: Vec<(f64, usize)> = on_old.iter().filter_map(|o| if (o.0, o.1) == (a, b) { Some((o.2, o.3)) } else if (o.1, o.0) == (a, b) { Some((1.0 - o.2, o.3)) } else { None }).collect();
+                let here = Half(a, b, e.vertices[i].bulge.unwrap_or(0.0));
+                let mut add: Vec<(f64, usize)> = on_old
+                    .iter()
+                    .filter_map(|o| if Half(o.0, o.1, o.2) == here { Some((o.3, o.4)) } else if Half(o.1, o.0, -o.2) == here { Some((1.0 - o.3, o.4)) } else { None })
+                    .collect();
                 add.sort_by(|x, y| x.0.total_cmp(&y.0));
                 add.dedup_by_key(|x| x.1);
                 // An arc's pieces keep its centre: each its share of the sweep.
@@ -607,28 +723,19 @@ pub(super) fn build(members: &[Input]) -> Result<Arrangement, &'static str> {
                 if let Some(last) = vertices.last_mut() {
                     last.bulge = g.map(|g| part_bulge(g, 0.0, ends[0]));
                 }
+                // A lot line through an earlier node marks it 0x800000; a
+                // feature line through a crossing two others made does not
+                // (measured: (1015, 210) on three lines).
                 for (k, (t, node)) in add.into_iter().enumerate() {
-                    vertices.push(V { node, bulge: g.map(|g| part_bulge(g, t, ends[k + 1])), inserted: true, shared: node < old_nodes });
+                    vertices.push(V { node, bulge: g.map(|g| part_bulge(g, t, ends[k + 1])), inserted: true, shared: m.lot_line && node < old_nodes });
                 }
             }
         }
-        let on_earlier = |node: usize| node < old_nodes || on_old.iter().any(|o| o.3 == node);
+        let on_earlier = |node: usize| node < old_nodes || on_old.iter().any(|o| o.4 == node);
         let loose_start = !s.faces.is_empty() && !on_earlier(own[0]);
         // Two pieces between the same two nodes (a line crossing an arc
-        // twice) are not written; a stretch two lines share is.
-        {
-            let len = vertices.len();
-            let count = if m.closed { len } else { len - 1 };
-            let mut pairs: Vec<(usize, usize, bool)> = s.member_segments().iter().map(|&(_, (a, b, g))| (a.min(b), a.max(b), g == 0.0)).collect();
-            pairs.extend((0..count).map(|i| {
-                let (a, b) = (vertices[i].node, vertices[(i + 1) % len].node);
-                (a.min(b), a.max(b), vertices[i].bulge.unwrap_or(0.0) == 0.0)
-            }));
-            pairs.sort();
-            if pairs.windows(2).any(|w| (w[0].0, w[0].1) == (w[1].0, w[1].1) && !(w[0].2 && w[1].2)) {
-                return Err("two lines meet twice between the same points");
-            }
-        }
+        // twice) are two segments, told apart by their bulges; a stretch
+        // two lines share is one.
         s.edges.push(EdgeState { vertices, closed: m.closed, feature_line: m.feature_line, lot_line: m.lot_line, present: 0, loose_start });
         let me = s.edges.len() - 1;
         let total = segment_count(&s.edges[me]);
@@ -640,20 +747,21 @@ pub(super) fn build(members: &[Input]) -> Result<Arrangement, &'static str> {
             let a = s.edges[me].vertices[j].node;
             let b = s.edges[me].vertices[(j + 1) % len].node;
             let g = s.edges[me].vertices[j].bulge.unwrap_or(0.0);
+            let ab = Half(a, b, g);
             // A stretch along an earlier line is in the graph already.
-            if segments.iter().any(|&(x, y, _)| (x, y) == (a, b) || (x, y) == (b, a)) {
+            if segments.iter().any(|&x| is_segment(x, ab)) {
                 s.edges[me].present = j + 1;
                 continue;
             }
             let a_free = s.outgoing(&segments, a).is_empty();
             let b_free = s.outgoing(&segments, b).is_empty();
             let face = if s.faces.is_empty() {
-                s.faces.push(FaceState { dirty: false, entries: vec![Entry::Live((a, b))], id: s.next_face });
+                s.faces.push(FaceState { dirty: false, entries: vec![Entry::Live(ab)], id: s.next_face });
                 s.next_face += 1;
                 0
             } else if a_free && b_free {
                 let f = s.face_at(&segments, s.nodes[a].0);
-                s.faces[f].entries.push(Entry::Live((a, b)));
+                s.faces[f].entries.push(Entry::Live(ab));
                 f
             } else if !a_free {
                 s.wedge(&segments, a, s.angle(a, b, g)).ok_or("a face cannot be found")?
@@ -666,8 +774,8 @@ pub(super) fn build(members: &[Input]) -> Result<Arrangement, &'static str> {
             }
             s.edges[me].present = j + 1;
             let segments = s.segments();
-            let right = s.cycle(&segments, (a, b));
-            if right.contains(&(b, a)) {
+            let right = s.cycle(&segments, ab);
+            if right.contains(&ab.twin()) {
                 // No split: a loose end, or a link between two loops.
                 if !a_free && !b_free {
                     let entries = &mut s.faces[face].entries;
@@ -684,10 +792,28 @@ pub(super) fn build(members: &[Input]) -> Result<Arrangement, &'static str> {
                 }
                 continue;
             }
-            let left = s.cycle(&segments, (b, a));
-            let (ar, al) = (s.area(&segments, &right), s.area(&segments, &left));
+            let left = s.cycle(&segments, ab.twin());
+            let (ar, al) = (s.area(&right), s.area(&left));
             let new_entry;
-            if ar < 0.0 && al < 0.0 {
+            let through = |c: &[Half], p: Vector2| c.iter().any(|h| near(s.nodes[h.0].0, p));
+            let kept_left = keep
+                .iter()
+                .find(|x| x.0 == face && mi + 1 == members.len())
+                .and_then(|x| match (through(&left, x.1), through(&right, x.1)) {
+                    (true, false) => Some(true),
+                    (false, true) => Some(false),
+                    _ => None,
+                });
+            if let (true, Some(keeper_left)) = (ar < 0.0 && al < 0.0, kept_left) {
+                // The part through the point keeps the face: its entry, or
+                // the segment where the entry is on the other part.
+                let k = s.faces[face].entries.iter().position(|e| right.contains(&e.half()) || left.contains(&e.half()));
+                // A split entry goes on by the half-edge after it there.
+                if let Some(k) = k.filter(|k| left.contains(&s.faces[face].entries[*k].half()) != keeper_left) {
+                    s.faces[face].entries[k] = Entry::Live(if keeper_left { ab.twin() } else { ab });
+                }
+                new_entry = if keeper_left { ab } else { ab.twin() };
+            } else if ar < 0.0 && al < 0.0 {
                 let k = s.faces[face].entries.iter().position(|e| right.contains(&e.half()) || left.contains(&e.half()));
                 // Where the face's first segment in member order is an
                 // alignment's, the part along it keeps the face (PC12,
@@ -697,35 +823,36 @@ pub(super) fn build(members: &[Input]) -> Result<Arrangement, &'static str> {
                 let first_left = s
                     .member_segments()
                     .iter()
-                    .find_map(|&(k, (p, q, _))| {
-                        let (r, l) = (right.contains(&(p, q)) || right.contains(&(q, p)), left.contains(&(p, q)) || left.contains(&(q, p)));
+                    .find_map(|&(k, (p, q, g))| {
+                        let (pq, qp) = (Half(p, q, g), Half(q, p, -g));
+                        let (r, l) = (right.contains(&pq) || right.contains(&qp), left.contains(&pq) || left.contains(&qp));
                         (r != l).then_some((k, l))
                     })
                     .filter(|(k, _)| !s.edges[*k].lot_line && !s.edges[*k].feature_line)
                     .map(|(_, l)| l);
                 match k.map(|k| (k, s.faces[face].entries[k])) {
-                    Some((_, Entry::Live(h))) if first_left.is_none_or(|l| l == left.contains(&h)) => new_entry = if left.contains(&h) { (a, b) } else { (b, a) },
+                    Some((_, Entry::Live(h))) if first_left.is_none_or(|l| l == left.contains(&h)) => new_entry = if left.contains(&h) { ab } else { ab.twin() },
                     // The keeper takes the segment as its entry.
                     Some((k, Entry::Live(_))) => {
                         let keeper_left = first_left == Some(true);
-                        s.faces[face].entries[k] = Entry::Live(if keeper_left { (b, a) } else { (a, b) });
-                        new_entry = if keeper_left { (a, b) } else { (b, a) };
+                        s.faces[face].entries[k] = Entry::Live(if keeper_left { ab.twin() } else { ab });
+                        new_entry = if keeper_left { ab } else { ab.twin() };
                     }
                     // The face keeps the part its old entry started in,
                     // with the segment as its entry (PB01, PB01r, PB02).
                     Some((k, Entry::Void(_, first))) if left.contains(&first) => {
-                        s.faces[face].entries[k] = Entry::Live((b, a));
-                        new_entry = (a, b);
+                        s.faces[face].entries[k] = Entry::Live(ab.twin());
+                        new_entry = ab;
                     }
                     Some((k, Entry::Void(..))) => {
-                        s.faces[face].entries[k] = Entry::Live((a, b));
-                        new_entry = (b, a);
+                        s.faces[face].entries[k] = Entry::Live(ab);
+                        new_entry = ab.twin();
                     }
                     None => return Err("a split face has no entry"),
                 }
             } else {
                 // A loop closed inside the face: its inside is the new face.
-                let (inner, outer, inner_half) = if ar < 0.0 { (&right, &left, (a, b)) } else { (&left, &right, (b, a)) };
+                let (inner, outer, inner_half) = if ar < 0.0 { (&right, &left, ab) } else { (&left, &right, ab.twin()) };
                 for e in s.faces[face].entries.iter_mut() {
                     if inner.contains(&e.half()) {
                         // From the entry's node, or the first node after it
@@ -795,8 +922,8 @@ fn renumber_faces(s: &mut State, me: usize, touched: &[usize]) {
             if !e.closed && i + 1 >= n {
                 continue;
             }
-            let (a, b) = (e.vertices[i].node, e.vertices[(i + 1) % n].node);
-            for f in [lookup((b, a)), lookup((a, b))].into_iter().flatten() {
+            let ab = Half(e.vertices[i].node, e.vertices[(i + 1) % n].node, e.vertices[i].bulge.unwrap_or(0.0));
+            for f in [lookup(ab.twin()), lookup(ab)].into_iter().flatten() {
                 if touched.contains(&f) && !order.contains(&f) {
                     order.push(f);
                 }
@@ -812,8 +939,8 @@ fn renumber_faces(s: &mut State, me: usize, touched: &[usize]) {
     for e in s.edges.iter().filter(|e| e.lot_line) {
         let n = e.vertices.len();
         for i in 0..segment_count(e) {
-            let (a, b) = (e.vertices[i].node, e.vertices[(i + 1) % n].node);
-            for h in [(b, a), (a, b)] {
+            let ab = Half(e.vertices[i].node, e.vertices[(i + 1) % n].node, e.vertices[i].bulge.unwrap_or(0.0));
+            for h in [ab.twin(), ab] {
                 if let Some(f) = lookup(h) {
                     last[f] = Some(h);
                 }
@@ -843,6 +970,10 @@ fn finish(s: &State) -> Result<Arrangement, &'static str> {
     }
     let lookup = |h: Half| face_of.iter().find(|x| x.0 == h).map(|x| x.1);
     let all = s.member_segments();
+    // The record counts a stretch two members share once for each: a
+    // node's half-edges are its members' segments (measured: a line drawn
+    // along another's segment, the faces beside it entered past both).
+    let runs: Vec<(usize, usize, f64)> = all.iter().map(|x| x.1).collect();
     let mut edges = Vec::new();
     for (k, e) in s.edges.iter().enumerate() {
         let len = e.vertices.len();
@@ -852,14 +983,14 @@ fn finish(s: &State) -> Result<Arrangement, &'static str> {
             let faces = if i + 1 == len && !e.closed {
                 (0, 0)
             } else {
-                let next = e.vertices[(i + 1) % len].node;
-                (lookup((next, v.node)).ok_or("a loop has no face")?, lookup((v.node, next)).ok_or("a loop has no face")?)
+                let h = Half(v.node, e.vertices[(i + 1) % len].node, v.bulge.unwrap_or(0.0));
+                (lookup(h.twin()).ok_or("a loop has no face")?, lookup(h).ok_or("a loop has no face")?)
             };
             let along = if i + 1 == len && !e.closed {
                 0
             } else {
-                let next = e.vertices[(i + 1) % len].node;
-                all.iter().filter(|&&(j, (a, b, _))| j != k && ((a, b) == (v.node, next) || (b, a) == (v.node, next))).map(|&(j, _)| if j < k { 0x1000 } else { 0x2000 }).fold(0, |x, y| x | y)
+                let h = Half(v.node, e.vertices[(i + 1) % len].node, v.bulge.unwrap_or(0.0));
+                all.iter().filter(|&&(j, x)| j != k && is_segment(x, h)).map(|&(j, _)| if j < k { 0x1000 } else { 0x2000 }).fold(0, |x, y| x | y)
             };
             vertices.push(Vertex { node: v.node as i32 + 1, bulge: v.bulge, inserted: v.inserted, shared: v.shared, faces, along });
         }
@@ -873,18 +1004,19 @@ fn finish(s: &State) -> Result<Arrangement, &'static str> {
                 .entries
                 .iter()
                 .map(|e| {
-                    let (from, to) = e.half();
-                    let k = s.outgoing(&segments, from).iter().position(|o| o.0 == to).unwrap_or(0);
-                    (from as i32 + 1, k as i32)
+                    let h = e.half();
+                    let k = s.outgoing(&runs, h.0).iter().position(|o| o.0 == h).unwrap_or(0);
+                    (h.0 as i32 + 1, k as i32)
                 })
                 .collect();
             let loops: Vec<Vec<Half>> = f.entries.iter().map(|e| s.cycle(&segments, e.half())).collect();
-            Face { flags: if f.dirty { 6 } else { 14 }, entries, label: label_point(s, &segments, &loops), loops: face_loops(s, &segments, &loops) }
+            Face { flags: if f.dirty { 6 } else { 14 }, entries, label: label_point(s, &loops), loops: face_loops(s, &loops) }
         })
         .collect();
-    let outgoing = (0..s.nodes.len()).map(|n| s.outgoing(&segments, n).iter().map(|o| o.0 as i32 + 1).collect()).collect();
-    let halves = face_of.iter().map(|((a, b), f)| ((*a as i32 + 1, *b as i32 + 1), *f)).collect();
-    Ok(Arrangement { nodes: s.nodes.clone(), edges, faces, face_ids: s.faces.iter().map(|f| f.id).collect(), next_face: s.next_face, outgoing, halves })
+    let outgoing = (0..s.nodes.len()).map(|n| s.outgoing(&runs, n).iter().map(|o| o.0 .1 as i32 + 1).collect()).collect();
+    let halves = face_of.iter().map(|(h, f)| ((h.0 as i32 + 1, h.1 as i32 + 1), *f)).collect();
+    let degree = (0..s.nodes.len()).map(|n| s.outgoing(&segments, n).len()).collect();
+    Ok(Arrangement { nodes: s.nodes.clone(), edges, faces, face_ids: s.faces.iter().map(|f| f.id).collect(), next_face: s.next_face, outgoing, degree, halves })
 }
 
 /// The arrangement of members that have no points (a container whose
@@ -896,7 +1028,7 @@ pub(super) fn without_points(outside: i32) -> Arrangement {
     let faces = (outside != 0).then(|| Face { flags: outside, entries: Vec::new(), label: Vector2::new(0.0, 0.0), loops: Vec::new() });
     let faces: Vec<Face> = faces.into_iter().collect();
     let face_ids: Vec<i32> = (1..=faces.len() as i32).collect();
-    Arrangement { nodes: Vec::new(), edges: Vec::new(), next_face: faces.len() as i32 + 1, faces, face_ids, outgoing: Vec::new(), halves: Vec::new() }
+    Arrangement { nodes: Vec::new(), edges: Vec::new(), next_face: faces.len() as i32 + 1, faces, face_ids, outgoing: Vec::new(), degree: Vec::new(), halves: Vec::new() }
 }
 
 impl Edge {
@@ -919,7 +1051,7 @@ impl Edge {
 /// renumbered `r + 2` (the outside face stays 1 and keeps every ring's
 /// outer entries); each ring's edge vertex faces follow (`2` → `r + 2`).
 pub(super) fn drawn_rings(inputs: &[Input<'_>]) -> Result<Arrangement, &'static str> {
-    let mut out = Arrangement { nodes: Vec::new(), edges: Vec::new(), faces: Vec::new(), face_ids: vec![1], next_face: 2, outgoing: Vec::new(), halves: Vec::new() };
+    let mut out = Arrangement { nodes: Vec::new(), edges: Vec::new(), faces: Vec::new(), face_ids: vec![1], next_face: 2, outgoing: Vec::new(), degree: Vec::new(), halves: Vec::new() };
     for (r, input) in inputs.iter().enumerate() {
         let face = r as i32 + 2;
         let a = build(std::slice::from_ref(input))?;
@@ -943,6 +1075,7 @@ pub(super) fn drawn_rings(inputs: &[Input<'_>]) -> Result<Arrangement, &'static 
         out.faces.push(Face { flags: a.faces[1].flags, entries: a.faces[1].entries.iter().map(|&(n, k)| (node(n), k)).collect(), label: a.faces[1].label, loops: a.faces[1].loops.clone() });
         out.face_ids.push(face);
         out.outgoing.extend(a.outgoing.iter().map(|list| list.iter().map(|t| t + o).collect()));
+        out.degree.extend(a.degree.iter().copied());
         out.halves.extend(a.halves.iter().map(|((x, y), f)| ((x + o, y + o), ring(*f))));
         out.next_face = face + 1;
     }
@@ -979,15 +1112,14 @@ fn arc_points(p: Vector2, q: Vector2, bulge: f64, n: usize, extremes: bool) -> V
 /// A face's boundary loops as straight pieces (arcs divided).
 type Loops = Vec<Vec<(Vector2, Vector2)>>;
 
-fn face_loops(s: &State, segments: &[(usize, usize, f64)], loops: &[Vec<Half>]) -> Loops {
-    let bulge = |h: &Half| segments.iter().find_map(|&(a, b, g)| if (a, b) == *h { Some(g) } else if (b, a) == *h { Some(-g) } else { None }).unwrap_or(0.0);
+fn face_loops(s: &State, loops: &[Vec<Half>]) -> Loops {
     loops
         .iter()
         .map(|run| {
             run.iter()
                 .flat_map(|h| {
                     let (p, q) = (s.nodes[h.0].0, s.nodes[h.1].0);
-                    let mut points = arc_points(p, q, bulge(h), 64, false);
+                    let mut points = arc_points(p, q, h.2, 64, false);
                     points.push(q);
                     points.windows(2).map(|w| (w[0], w[1])).collect::<Vec<_>>()
                 })
@@ -1072,27 +1204,19 @@ impl Arrangement {
 /// a notch up (WP18), a diagonal side to where the side stops mattering
 /// (WP19). A middle off a triangle gives its centroid (WP17).
 // ponytail: the slide samples 4096 points along each line, then refines;
-// other faces whose middle is off the face take the middle of the widest
-// run of the horizontal line through it.
-fn label_point(s: &State, segments: &[(usize, usize, f64)], loops: &[Vec<Half>]) -> Vector2 {
-    let bulge = |h: &Half| segments.iter().find_map(|&(a, b, g)| if (a, b) == *h { Some(g) } else if (b, a) == *h { Some(-g) } else { None }).unwrap_or(0.0);
-    let ends: Vec<(Vector2, Vector2, f64)> = loops.iter().flatten().map(|h| (s.nodes[h.0].0, s.nodes[h.1].0, bulge(h))).collect();
+// a face whose middle is off it and whose two lines through the middle
+// miss it takes the middle of the widest run of the horizontal line.
+fn label_point(s: &State, loops: &[Vec<Half>]) -> Vector2 {
+    let ends: Vec<(Vector2, Vector2, f64)> = loops.iter().flatten().map(|h| (s.nodes[h.0].0, s.nodes[h.1].0, h.2)).collect();
     let Some(first) = ends.first() else { return Vector2::new(0.0, 0.0) };
     let extents: Vec<Vector2> = ends.iter().flat_map(|e| arc_points(e.0, e.1, e.2, 1, true)).collect();
     let (lo, hi) = extents.iter().fold((first.0, first.0), |(lo, hi), p| (Vector2::new(lo.x.min(p.x), lo.y.min(p.y)), Vector2::new(hi.x.max(p.x), hi.y.max(p.y))));
     let c = (lo + hi) * 0.5;
-    let pieces = face_loops(s, segments, loops);
+    let pieces = face_loops(s, loops);
     let scale = (hi - lo).length().max(1.0);
     let triangle = ends.len() == 3;
     if triangle && ends.iter().any(|e| e.2 != 0.0) {
         return curved_triangle_label(&ends).unwrap_or(c);
-    }
-    if !face_holds(&pieces, c) && !triangle {
-        let halves: Vec<(Vector2, Vector2)> = pieces.iter().flatten().copied().collect();
-        let mut xs: Vec<f64> = halves.iter().filter(|(a, b)| (a.y <= c.y) != (b.y <= c.y)).map(|(a, b)| a.x + (c.y - a.y) * (b.x - a.x) / (b.y - a.y)).collect();
-        xs.sort_by(f64::total_cmp);
-        let runs: Vec<(f64, f64)> = xs.chunks_exact(2).map(|r| (r[0], r[1])).collect();
-        return runs.iter().max_by(|a, b| (a.1 - a.0).total_cmp(&(b.1 - b.0))).map_or(c, |r| Vector2::new((r.0 + r.1) / 2.0, c.y));
     }
     let depth = |p: Vector2| if face_holds(&pieces, p) { distance(&pieces, p) } else { -1.0 };
     let tol = 1e-12 * scale;
@@ -1150,6 +1274,21 @@ fn label_point(s: &State, segments: &[(usize, usize, f64)], loops: &[Vec<Half>])
     }
     best.unwrap_or((depth(c), c))
     };
+    if !face_holds(&pieces, c) && !triangle {
+        // The slide finds the label from a middle off the face too
+        // (measured: a right-of-way strip between a parcel's side lines,
+        // its fillets and the offset line, whose extents' middle (50, 120)
+        // lies on its own offset edge, is labelled at (50, 110)).
+        let (d, p) = slide();
+        if d > 0.0 {
+            return p;
+        }
+        let halves: Vec<(Vector2, Vector2)> = pieces.iter().flatten().copied().collect();
+        let mut xs: Vec<f64> = halves.iter().filter(|(a, b)| (a.y <= c.y) != (b.y <= c.y)).map(|(a, b)| a.x + (c.y - a.y) * (b.x - a.x) / (b.y - a.y)).collect();
+        xs.sort_by(f64::total_cmp);
+        let runs: Vec<(f64, f64)> = xs.chunks_exact(2).map(|r| (r[0], r[1])).collect();
+        return runs.iter().max_by(|a, b| (a.1 - a.0).total_cmp(&(b.1 - b.0))).map_or(c, |r| Vector2::new((r.0 + r.1) / 2.0, c.y));
+    }
     let (slid_depth, slid) = slide();
     if !triangle {
         return slid;
@@ -1231,6 +1370,26 @@ fn curved_triangle_label(ends: &[(Vector2, Vector2, f64)]) -> Option<Vector2> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn survey_crest_site_keeps_parallel_nodes_and_shares_exact_endpoints() {
+        for origin in [Vector2::new(0.0, 0.0), Vector2::new(500_000.0, 1_500_000.0)] {
+            let toe = [(origin, None), (origin + Vector2::new(8.0, 0.0), None)];
+            let crest = [
+                (origin + Vector2::new(0.0, 0.01), None),
+                (origin + Vector2::new(8.0, 0.01), None),
+            ];
+            let extension = [crest[1], (origin + Vector2::new(12.0, 0.01), None)];
+            let members = [(&toe, &[0.0, 0.0]), (&crest, &[2.0, 2.0]), (&extension, &[2.0, 2.0])]
+                .map(|(path, elevations)| Input {
+                    path, elevations, closed: false, feature_line: true, lot_line: false,
+                });
+            let result = build(&members).unwrap();
+            assert_eq!(result.nodes.len(), 5, "site around {origin:?}");
+            assert_ne!(result.edges[0].vertices[1].node, result.edges[1].vertices[1].node);
+            assert_eq!(result.edges[1].vertices[1].node, result.edges[2].vertices[0].node);
+        }
+    }
 
     fn label(points: &[(f64, f64)]) -> Vector2 {
         let path: Vec<(Vector2, Option<f64>)> = points.iter().map(|p| (Vector2::new(p.0, p.1), None)).collect();

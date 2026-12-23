@@ -131,6 +131,32 @@ impl TinSurface {
     }
 }
 
+/// The local name in a compact TIN data-reference text stream.
+pub(super) fn compact_reference_name(strings: &[String]) -> Option<&str> {
+    let [first, second, path, class, qualified, local, _, last] = strings else {
+        return None;
+    };
+    if !first.is_empty() || !second.is_empty() || !last.is_empty() || class != "AeccDbSurfaceTin" {
+        return None;
+    }
+    let (source, source_name) = qualified.rsplit_once(':')?;
+    if source_name.trim().is_empty() || source_name.eq_ignore_ascii_case(class) {
+        return None;
+    }
+    let filename = path.rsplit(['\\', '/']).next()?;
+    let source_filename = source.rsplit(['\\', '/']).next()?;
+    if !filename.to_ascii_lowercase().ends_with(".dwg") || !filename.eq_ignore_ascii_case(source_filename) {
+        return None;
+    }
+    let numbered = local.strip_prefix(source_name)
+        .and_then(|suffix| suffix.strip_prefix(" ("))
+        .and_then(|suffix| suffix.strip_suffix(')'))
+        .is_some_and(|suffix| suffix.split(") (").all(|number| {
+            !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+        }));
+    (local == source_name || numbered).then_some(local)
+}
+
 /// The triangulation block of a surface body, after its definitions (see
 /// [`triangulation_at`]); `None` when the definitions do not read.
 pub(super) fn find(data: &[u8], start: usize, end: usize) -> Option<TinSurface> {
@@ -186,6 +212,22 @@ pub enum TinBreaklineType {
     NonDestructive = 24,
 }
 
+/// The elevation a standard or proximity breakline takes where it crosses
+/// an earlier breakline (the surface build option of the same name).
+/// `UseNone` keeps the earlier breakline and leaves the crossing segment
+/// out; the others split both at the crossing with one shared vertex at
+/// the earlier line's (`UseFirst`), the later line's (`UseLast`) or their
+/// average (`UseAverage`) interpolated elevation there.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum TinCrossingElevation {
+    #[default]
+    UseNone,
+    UseFirst,
+    UseLast,
+    UseAverage,
+}
+
 /// One step of a surface definition.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -222,8 +264,36 @@ pub enum TinOperation {
     /// that face list (see the module header's "Flag words"); the `value`
     /// is 0 in the corpus samples.
     Import { file_time: u64, value: i32 },
-    /// The vertices inside this plan polygon.
-    Polygon(Vec<Vector2>),
+    /// Kind 35, lines deleted together: the edges through these plan
+    /// positions (their midpoints).
+    DeleteLines(Vec<Vector2>),
+    /// Kind 36, vertices deleted together: the vertices at these plan
+    /// positions.
+    DeleteVertices(Vec<Vector2>),
+    /// Kind 37, several vertices' elevations: the vertices at these plan
+    /// positions take `elevation`, or are raised by it when `delta` (the
+    /// flags word's 0x20 bit).
+    VerticesElevation { vertices: Vec<Vector2>, elevation: f64, delta: bool },
+    /// Kind 16, wall breaklines: the lines as the other breaklines keep
+    /// them, three values as stored (1, 1, 1 in the sample; one of them is
+    /// the wall's side) and one wall elevation per vertex.
+    WallBreaklines { lines: TinLines, stored: [i32; 3], elevations: Vec<f64> },
+    /// Kind 42, 3D faces copied from drawing objects: the object type (4
+    /// faces), whether the faces' edges are kept as triangle edges, the
+    /// faces' corners and their edges as pairs of corner indices.
+    Faces { object_type: i32, maintain_edges: bool, points: Vec<Vector3>, edges: Vec<[i32; 2]> },
+    /// Kind 11, smoothing: the Kriging variogram's A and C values and its
+    /// nugget effect, as stored (with natural neighbour interpolation they
+    /// are whatever the application left there, not inputs), a word of
+    /// option bits (the method: 0x2 Kriging, 0x4 natural neighbour; the
+    /// output locations: 0x10_0000 grid, 0x20_0000 centroids, 0x40_0000
+    /// random points, 0x80_0000 edge midpoints; the Kriging model: 0x800
+    /// linear, 0x1000 monomial, 0x2000 spherical, 0x4000 exponential,
+    /// 0x8000 gaussian; other bits as stored), Kriging's sample vertices
+    /// (none for natural neighbour) and the output points. The grid's
+    /// spacing, orientation and region are not stored, only the points
+    /// they give.
+    Smooth { a: f64, c: f64, nugget: f64, options: i32, samples: Vec<Vector3>, points: Vec<Vector3> },
     /// A 4x4 matrix, row by row.
     Transform([f64; 16]),
     /// Another surface pasted in (the definition's source).
@@ -260,6 +330,24 @@ pub enum TinOperation {
     /// kept when its option is off), the region (0, the surface border, in
     /// every sample) and the count of points removed.
     Simplify { method: i32, options: i32, percentage: f64, elevation_change: f64, region: i32, removed: i32 },
+    /// Kind 6, a TIN volume surface's comparison: the cut and fill
+    /// factors (1.0 unless set). Its sources are the comparison surface,
+    /// then the base surface; it keeps two texts.
+    TinVolume { cut_factor: f64, fill_factor: f64 },
+    /// Kind 3, a grid volume surface's comparison: the cut and fill
+    /// factors, the grid spacing, two values as stored (0, 0 in the
+    /// samples) and the grid orientation (radians). Sources and texts as
+    /// [`TinOperation::TinVolume`].
+    GridVolume { cut_factor: f64, fill_factor: f64, spacing: Vector2, stored: [f64; 2], orientation: f64 },
+    /// Kind 7, a DEM file read into a grid surface (its path is the
+    /// definition's text), with the file's date as a FILETIME, a 64-bit
+    /// value as stored and three option bits as stored. The command keeps
+    /// the value (0x481D_6F28_2FBB_9316 in every sample) and the bits
+    /// `100`; a grid made through the API keeps no value and `010`.
+    DemFile { file_time: u64, stored: Option<u64>, options: u8 },
+    /// Kind 28, a DEM file read into a TIN surface: kind 7's data. It keeps
+    /// two texts, the file's path and one more (empty in the sample).
+    TinDemFile { file_time: u64, stored: Option<u64>, options: u8 },
 }
 
 /// One definition: its operation and identifier, and its texts and
@@ -282,8 +370,8 @@ impl TinDefinition {
     /// Texts the definition takes from the record's text list.
     pub fn text_count(&self) -> usize {
         match &self.operation {
-            TinOperation::Import { .. } => 2,
-            TinOperation::PointGroup | TinOperation::Breaklines(..) | TinOperation::Contours(_) | TinOperation::Boundary { .. } | TinOperation::PasteSurface | TinOperation::DrawingObjects { .. } | TinOperation::PointFile { .. } | TinOperation::CorridorSurface(_) | TinOperation::TinFile { .. } | TinOperation::GradingGroup => 1,
+            TinOperation::Import { .. } | TinOperation::TinVolume { .. } | TinOperation::GridVolume { .. } | TinOperation::TinDemFile { .. } => 2,
+            TinOperation::WallBreaklines { .. } | TinOperation::Faces { .. } | TinOperation::PointGroup | TinOperation::Breaklines(..) | TinOperation::Contours(_) | TinOperation::Boundary { .. } | TinOperation::PasteSurface | TinOperation::DrawingObjects { .. } | TinOperation::PointFile { .. } | TinOperation::CorridorSurface(_) | TinOperation::TinFile { .. } | TinOperation::GradingGroup | TinOperation::DemFile { .. } => 1,
             _ => 0,
         }
     }
@@ -292,10 +380,26 @@ impl TinDefinition {
     pub fn source_count(&self) -> usize {
         match &self.operation {
             TinOperation::PointGroup | TinOperation::PasteSurface | TinOperation::PointFile { .. } | TinOperation::CorridorSurface(_) => 1,
-            TinOperation::Breaklines(_, l) | TinOperation::Contours(l) | TinOperation::Boundary { lines: l, .. } => l.objects as usize,
+            TinOperation::TinVolume { .. } | TinOperation::GridVolume { .. } => 2,
+            TinOperation::Breaklines(_, l) | TinOperation::Contours(l) | TinOperation::Boundary { lines: l, .. } | TinOperation::WallBreaklines { lines: l, .. } => l.objects as usize,
             _ => 0,
         }
     }
+}
+
+/// Which of the three head forms `read_definitions` read the block
+/// through: the counted form the writer emits, or one of the two
+/// alternate counts (see [`read_definitions`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DefinitionsForm {
+    Counted,
+    /// The application's no-definitions form (see [`definitions_count`]):
+    /// no definitions block at all.
+    Empty,
+    AlternateCount,
+    Wide,
+    /// The counts in their 32-bit form (see [`read_long_count_definitions`]).
+    LongCount,
 }
 
 /// The definitions of a surface record.
@@ -304,7 +408,10 @@ pub(super) struct Definitions {
     pub auto_rebuild: bool,
     /// The elevation analysis ranges (see [`elevation_ranges`]); each keeps
     /// two texts after the definitions' texts.
-    pub ranges: usize,
+    pub ranges: Vec<TinElevationRange>,
+    /// The bits the ranges block takes; `None` without a definitions block.
+    pub ranges_at: Option<(usize, usize)>,
+    pub form: DefinitionsForm,
 }
 
 pub(super) const AUTO_REBUILD: i32 = 0x0100_0000;
@@ -312,39 +419,126 @@ pub(super) const AUTO_REBUILD: i32 = 0x0100_0000;
 /// The definitions block:
 ///
 /// ```text
-/// head: 10 bits 8 + 32 x count, RC 2 + 8 x count, RC (4 with a boundary,
-///   else 2), RC (0x81 with contours, else 0x80);
+/// head: 10 bits count (`unpack_count`), RC 2 + 8 x (count & 31),
+///   RC (4 with a boundary, else 2), RC (0x81 with contours, else 0x80);
 /// 2 bits, BL 0, 2 bits 00, RC 0x0C (0x0A and a byte, 8 x the snapshot's
-///   index, once the application rebuilt the snapshot: TS03, TO03 to TO05),
-///   RC 0x80 + breakline count / 2, B,
+///   index, once the application rebuilt the snapshot: TS03, TO03 to TO05)
+///   whose last bit is the first code bit of BL serial (8 bits for a small
+///   serial, 32 for a large one: a 255-operation surface),
 /// count x { BL kind, BL flags, BL 16, GUID, BL named, data (`read_operation`) },
 /// elevation ranges (`elevation_ranges`), BL options (0x01000000: rebuild
 /// automatically), 2 bits
 /// ```
 // ponytail: the head's other bits, the two bits after it, the 0x0C field
 // and the bit are skipped here; the writer stores them as the samples show them.
-pub(super) fn read_definitions(bits: &mut Bits) -> Option<Definitions> {
+pub(super) fn read_definitions(bits: &mut Bits<'_>) -> Option<Definitions> {
+    let start = bits.pos;
+    if let Some(mut found) = read_counted_definitions(bits, 0) {
+        found.form = DefinitionsForm::Counted;
+        return Some(found);
+    }
+    bits.pos = start;
+    if let Some(mut found) = read_long_count_definitions(bits) {
+        found.form = DefinitionsForm::LongCount;
+        return Some(found);
+    }
+    // Validate the compact alternate count and the full-width count
+    // against an extended trailer before publishing any definitions.
+    bits.pos = start;
+    let (mut found, expectation) = match read_counted_definitions(bits, 256) {
+        Some(mut found) => {
+            found.form = DefinitionsForm::AlternateCount;
+            (found, TrailerExpectation::AlternateCompactCount)
+        }
+        None => {
+            bits.pos = start;
+            (read_wide_definitions(bits)?, TrailerExpectation::WideCount)
+        }
+    };
+    found.form = DefinitionsForm::Wide;
+    let after_definitions = bits.pos;
+    read_marker(bits, expectation)?;
+    bits.pos = after_definitions;
+    Some(found)
+}
+
+fn read_counted_definitions(bits: &mut Bits<'_>, count_bias: usize) -> Option<Definitions> {
     let first = usize::from(bits.bits_value(2)?) << 8 | usize::from(bits.bits_value(8)?);
     let count = bits.raw_short_byte()?;
     bits.raw_short_byte()?;
-    // The byte keeps the highest count the surface had (a removed snapshot
-    // leaves it one above: TS05); the ten bits hold the current one.
-    let n = (first >= 8 && (first - 8) % 32 == 0).then(|| (first - 8) / 32)?;
-    if bits.raw_short_byte()? & 0x80 == 0 || usize::from(count >> 3) < n {
+    // The byte keeps the low five bits of the highest count the surface had
+    // (a removed snapshot leaves it one above: TS05); the ten bits hold the
+    // current one. Past 31 the byte wraps, so it only bounds smaller counts.
+    let n = unpack_count(first)?.checked_sub(count_bias)?;
+    if bits.raw_short_byte()? & 0x80 == 0 || (n < 32 && usize::from(count >> 3) < n) {
         return None;
     }
     bits.skip(2)?;
     bits.bit_long()?;
     bits.skip(2)?;
-    if bits.bits_value(8)? == 0x0A {
+    if bits.bits_value(7)? == 0x0A >> 1 {
         bits.skip(8)?;
     }
-    bits.skip(9)?;
-    let list = (0..n).map(|_| read_operation(bits)).collect::<Option<_>>()?;
+    bits.bit_long()?;
+    read_definition_records(bits, n)
+}
+
+/// The head read as the longs it is:
+///
+/// ```text
+/// BL count, BL highest count, BL 1 (2 with a boundary), BL 1 (2 with
+/// contours), BL 1, BL (0, or 4 once the application rebuilt the
+/// snapshot), BL serial
+/// ```
+///
+/// Below 256 both counts take the BL's one-byte form, which the counted
+/// form reads as the `RC 1, 5 bits` item `definitions_at` skips and the
+/// ten bits after it; from 256 definitions they take the 32-bit form
+/// (#1417: surfaces of 256 and 257 build operations). A surface whose
+/// definitions were all removed keeps a count of 0 in the BL's two-bit
+/// form, the highest count as before (a surface made through the
+/// application's object model, its one breakline removed: `BL 0, BL 1, BL 1,
+/// BL 1, BL 1, BL 1, BL 1`). `bits` stands where `definitions_at` left it,
+/// five bits into the first count.
+fn read_long_count_definitions(bits: &mut Bits<'_>) -> Option<Definitions> {
+    bits.pos = bits.pos.checked_sub(13)?;
+    (bits.raw_short_byte()? == 1).then_some(())?;
+    let n = usize::try_from(bits.bit_long()?).ok().filter(|n| *n == 0 || (*n >= 256 && *n <= bits.remaining() / 128))?;
+    let highest = usize::try_from(bits.bit_long()?).ok()?;
+    (highest >= n).then_some(())?;
+    for _ in 0..2 {
+        matches!(bits.bit_long()?, 1 | 2).then_some(())?;
+    }
+    (bits.bit_long()? == 1).then_some(())?;
+    bits.bit_long()?;
+    bits.bit_long()?;
+    read_definition_records(bits, n)
+}
+
+/// A wide count uses a zero packed field, the flag 0xA0, eight and five
+/// zero bits, the raw 32-bit count, and BL 2, 1, 1, 0, 1.
+fn read_wide_definitions(bits: &mut Bits<'_>) -> Option<Definitions> {
+    (bits.bits_value(2)? == 0
+        && bits.raw_short_byte()? == 0
+        && bits.raw_short_byte()? == 0xA0
+        && bits.raw_short_byte()? == 0
+        && bits.bits_value(5)? == 0).then_some(())?;
+    let count = usize::try_from(bits.raw_long()?).ok()?;
+    // The packed form represents at most 767 entries. Each entry in
+    // either form has a 128-bit operation identifier.
+    (count >= 768 && count <= bits.remaining() / 128).then_some(())?;
+    [2, 1, 1, 0, 1].into_iter().all(|expected| bits.bit_long() == Some(expected)).then_some(())?;
+    read_definition_records(bits, count)
+}
+
+fn read_definition_records(bits: &mut Bits<'_>, count: usize) -> Option<Definitions> {
+    let list = (0..count).map(|_| read_operation(bits)).collect::<Option<_>>()?;
+    let from = bits.pos;
     let ranges = elevation_ranges(bits)?;
+    let ranges_at = Some((from, bits.pos));
     let options = bits.bit_long()?;
     bits.skip(2)?;
-    Some(Definitions { list, auto_rebuild: options & AUTO_REBUILD != 0, ranges })
+    Some(Definitions { list, auto_rebuild: options & AUTO_REBUILD != 0, ranges, ranges_at, form: DefinitionsForm::Counted })
 }
 
 /// The surface's elevation analysis ranges, after the definitions:
@@ -366,20 +560,22 @@ pub(super) fn read_definitions(bits: &mut Bits) -> Option<Definitions> {
 /// eight-range surfaces (Intro-2, Parcel-1E, Parcel-3A).
 // ponytail: the RC, the BD before the volume and the two colors' and
 // three BS' meanings are not named (constant in the samples).
-fn elevation_ranges(bits: &mut Bits) -> Option<usize> {
+pub(super) fn elevation_ranges(bits: &mut Bits<'_>) -> Option<Vec<TinElevationRange>> {
     (bits.bits_value(2)? == 0).then_some(())?;
     let n = usize::from(bits.bits_value(6)?);
+    let mut ranges = Vec::with_capacity(n);
     for _ in 0..n {
         (bits.bits_value(2)? == 0b10).then_some(())?;
-        bits.bit_long()?;
+        let color = bits.bit_long()? as u32;
         bits.skip(8)?;
-        for _ in 0..4 {
-            bits.bit_double()?;
-        }
-        bits.skip(4 * 64)?;
-        bits.bit_long()?;
+        let min_elevation = bits.bit_double()?;
+        let max_elevation = bits.bit_double()?;
+        let area_2d = bits.bit_double()?;
+        let area_3d = bits.bit_double()?;
+        let extents = [bits.raw_double()?, bits.raw_double()?, bits.raw_double()?, bits.raw_double()?];
+        let triangles = bits.bit_long()?;
         bits.bit_double()?;
-        bits.bit_double()?;
+        let volume = bits.bit_double()?;
         for _ in 0..2 {
             bits.bit_short()?;
             bits.bit_long()?;
@@ -391,23 +587,65 @@ fn elevation_ranges(bits: &mut Bits) -> Option<usize> {
         for _ in 0..2 {
             (bits.bit_long()? == 0).then_some(())?;
         }
+        ranges.push(TinElevationRange { color_word: color, min_elevation, max_elevation, area_2d, area_3d, extents, triangles, volume });
     }
     (bits.bits_value(2)? == 0).then_some(())?;
     for _ in 0..3 {
         (bits.bits_value(8)? == 0).then_some(())?;
     }
-    Some(n)
+    Some(ranges)
 }
 
-fn vector2(bits: &mut Bits) -> Option<Vector2> {
+/// One elevation analysis range of a surface (the surface's Analysis
+/// tab writes them; see [`elevation_ranges`]).
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TinElevationRange {
+    /// The range's colour as stored (`0xC3000000 | colour index`, or
+    /// another colour method); [`TinElevationRange::color`] decodes it.
+    pub color_word: u32,
+    pub min_elevation: f64,
+    pub max_elevation: f64,
+    /// The range's area in plan and on the surface.
+    pub area_2d: f64,
+    pub area_3d: f64,
+    /// The range's extents in plan: minimum x, y, maximum x, y (`f64::MAX`
+    /// and `f64::MIN` when the surface has nothing in the range).
+    pub extents: [f64; 4],
+    /// The triangles the analysis counted in the range.
+    pub triangles: i32,
+    /// The surface's volume between the range's elevations.
+    pub volume: f64,
+}
+
+impl TinElevationRange {
+    /// The range's colour; `None` for a colour method not known here.
+    pub fn color(&self) -> Option<crate::types::Color> {
+        super::label_style::color_of(self.color_word)
+    }
+
+    /// `color` as [`Self::color_word`] stores it; `None` unless it is an
+    /// index or a true color.
+    pub fn word_of(color: crate::types::Color) -> Option<u32> {
+        use crate::types::Color;
+        let bytes = match color {
+            Color::Index(i) => [i, 0, 0, 0xC3],
+            Color::Rgb { r, g, b } => [b, g, r, 0xC2],
+            _ => return None,
+        };
+        Some(u32::from_le_bytes(bytes))
+    }
+}
+
+fn vector2(bits: &mut Bits<'_>) -> Option<Vector2> {
     Some(Vector2::new(bits.bit_double()?, bits.bit_double()?))
 }
 
-fn vector3(bits: &mut Bits) -> Option<Vector3> {
+fn vector3(bits: &mut Bits<'_>) -> Option<Vector3> {
     Some(Vector3::new(bits.bit_double()?, bits.bit_double()?, bits.bit_double()?))
 }
 
-fn points(bits: &mut Bits) -> Option<Vec<Vector3>> {
+fn points(bits: &mut Bits<'_>) -> Option<Vec<Vector3>> {
     let n = usize::try_from(bits.bit_long()?).ok().filter(|n| n * 6 <= bits.remaining())?;
     (0..n).map(|_| vector3(bits)).collect()
 }
@@ -416,7 +654,7 @@ fn points(bits: &mut Bits) -> Option<Vec<Vector3>> {
 /// (1 to k, one per object or held line; k is also the definition's
 /// `named` value), BD maximum distance, BD weeding distance, BD weeding
 /// angle`.
-fn lines(bits: &mut Bits) -> Option<TinLines> {
+fn lines(bits: &mut Bits<'_>) -> Option<TinLines> {
     let objects = u32::try_from(bits.bit_long()?).ok()?;
     let mid_ordinate = bits.bit_double()?;
     let m = usize::try_from(bits.bit_long()?).ok().filter(|m| *m <= bits.remaining())?;
@@ -434,7 +672,7 @@ fn lines(bits: &mut Bits) -> Option<TinLines> {
     })
 }
 
-fn guid(bits: &mut Bits) -> Option<[u8; 16]> {
+fn guid(bits: &mut Bits<'_>) -> Option<[u8; 16]> {
     let mut g = [0u8; 16];
     for b in &mut g {
         *b = bits.raw_short_byte()?;
@@ -455,7 +693,14 @@ fn guid(bits: &mut Bits) -> Option<[u8; 16]> {
 ///  8 move vertex, 22 add line:  4BD
 /// 17 raise:                     BD
 /// 33 import:                    BL, BL (a FILETIME, high half first), BL
-/// 35 polygon:                   BL n, n x { RD x, RD y }
+/// 35 delete lines, 36 delete vertices: BL n, n x { RD x, RD y }
+/// 37 vertices' elevation:       BL n, n x { RD x, RD y }, BD (flags 0x20: a raise)
+/// 16 wall breaklines:           lines, 3 BL, BL n, n x BD
+/// 42 3D faces:                  BL object type, BL maintain edges, BL n,
+///                               n x 3BD, BL m, m x { BL, BL }
+/// 28 DEM file (TIN):            as 7
+/// 11 smoothing:                 BD a, BD c, BD nugget, BL options, BL n,
+///                               n x 3BD (samples), BL m, m x 3BD (points)
 /// 34 transform:                 16 RD (row by row), BL
 /// 40:                           BL
 /// 12 paste surface:             nothing (the surface is a source)
@@ -467,10 +712,39 @@ fn guid(bits: &mut Bits) -> Option<[u8; 16]> {
 /// 29 grading group:             nothing (the group is a source)
 /// 43 simplify:                  BL method, BL options, BD percentage, BD
 ///                               elevation change, BL region, BL removed
+///  6 TIN volume:                BD cut factor, BD fill factor
+///  3 grid volume:               BD cut factor, BD fill factor, BD spacing x,
+///                               BD spacing y, 2 BD, BD orientation
+///  7 DEM file:                  BL, BL (a FILETIME, high half first),
+///                               [RL, RL: a value, low half first], 3 bits
 /// ```
-pub(super) fn read_operation(bits: &mut Bits) -> Option<TinDefinition> {
+fn raw_vertices(bits: &mut Bits<'_>) -> Option<Vec<Vector2>> {
+    let n = usize::try_from(bits.bit_long()?).ok().filter(|n| n.checked_mul(128).is_some_and(|size| size <= bits.remaining()))?;
+    (0..n).map(|_| Some(Vector2::new(bits.raw_double()?, bits.raw_double()?))).collect()
+}
+
+/// A DEM file's data (kinds 7 and 28): `BL, BL` a FILETIME, high half
+/// first, `[RL, RL]` a value, low half first, and 3 option bits.
+fn dem_file(bits: &mut Bits<'_>) -> Option<(u64, Option<u64>, u8)> {
+    let high = bits.bit_long()? as u32;
+    let low = bits.bit_long()? as u32;
+    let file_time = (u64::from(high) << 32) | u64::from(low);
+    // The option bits are never 000; three zero bits open the value.
+    let at = bits.pos;
+    match bits.bits_value(3)? {
+        0 => {
+            bits.pos = at;
+            let low = bits.raw_long()? as u32;
+            let high = bits.raw_long()? as u32;
+            Some((file_time, Some((u64::from(high) << 32) | u64::from(low)), bits.bits_value(3)?))
+        }
+        options => Some((file_time, None, options)),
+    }
+}
+
+pub(super) fn read_operation(bits: &mut Bits<'_>) -> Option<TinDefinition> {
     let kind = bits.bit_long()?;
-    bits.bit_long()?;
+    let flags = bits.bit_long()?;
     bits.bit_long()?;
     let id = guid(bits)?;
     bits.bit_long()?;
@@ -509,10 +783,32 @@ pub(super) fn read_operation(bits: &mut Bits) -> Option<TinDefinition> {
             let low = bits.bit_long()? as u32;
             TinOperation::Import { file_time: (u64::from(high) << 32) | u64::from(low), value: bits.bit_long()? }
         }
-        35 => {
-            let n = usize::try_from(bits.bit_long()?).ok().filter(|n| n * 128 <= bits.remaining())?;
-            TinOperation::Polygon((0..n).map(|_| Some(Vector2::new(bits.raw_double()?, bits.raw_double()?))).collect::<Option<_>>()?)
+        35 => TinOperation::DeleteLines(raw_vertices(bits)?),
+        36 => TinOperation::DeleteVertices(raw_vertices(bits)?),
+        37 => TinOperation::VerticesElevation { vertices: raw_vertices(bits)?, elevation: bits.bit_double()?, delta: flags & 0x20 != 0 },
+        16 => {
+            let lines = lines(bits)?;
+            let stored = [bits.bit_long()?, bits.bit_long()?, bits.bit_long()?];
+            let n = usize::try_from(bits.bit_long()?).ok().filter(|n| n.checked_mul(2).is_some_and(|size| size <= bits.remaining()))?;
+            let elevations = (0..n).map(|_| bits.bit_double()).collect::<Option<_>>()?;
+            TinOperation::WallBreaklines { lines, stored, elevations }
         }
+        42 => {
+            let object_type = bits.bit_long()?;
+            let maintain_edges = bits.bit_long()? != 0;
+            let points = points(bits)?;
+            let m = usize::try_from(bits.bit_long()?).ok().filter(|m| m.checked_mul(4).is_some_and(|size| size <= bits.remaining()))?;
+            let edges = (0..m).map(|_| Some([bits.bit_long()?, bits.bit_long()?])).collect::<Option<_>>()?;
+            TinOperation::Faces { object_type, maintain_edges, points, edges }
+        }
+        11 => TinOperation::Smooth {
+            a: bits.bit_double()?,
+            c: bits.bit_double()?,
+            nugget: bits.bit_double()?,
+            options: bits.bit_long()?,
+            samples: points(bits)?,
+            points: points(bits)?,
+        },
         34 => {
             let mut m = [0.0; 16];
             for v in &mut m {
@@ -545,6 +841,22 @@ pub(super) fn read_operation(bits: &mut Bits) -> Option<TinDefinition> {
             region: bits.bit_long()?,
             removed: bits.bit_long()?,
         },
+        6 => TinOperation::TinVolume { cut_factor: bits.bit_double()?, fill_factor: bits.bit_double()? },
+        3 => TinOperation::GridVolume {
+            cut_factor: bits.bit_double()?,
+            fill_factor: bits.bit_double()?,
+            spacing: vector2(bits)?,
+            stored: [bits.bit_double()?, bits.bit_double()?],
+            orientation: bits.bit_double()?,
+        },
+        7 => {
+            let (file_time, stored, options) = dem_file(bits)?;
+            TinOperation::DemFile { file_time, stored, options }
+        }
+        28 => {
+            let (file_time, stored, options) = dem_file(bits)?;
+            TinOperation::TinDemFile { file_time, stored, options }
+        }
         _ => return None,
     };
     Some(TinDefinition { operation, id, texts: Vec::new(), sources: Vec::new() })
@@ -560,7 +872,14 @@ pub(super) fn definitions_count(data: &[u8], start: usize, end: usize) -> Option
     let at = definitions_at(data, start, end)?;
     let mut bits = Bits::new(data, at, end);
     let first = usize::from(bits.bits_value(2)?) << 8 | usize::from(bits.bits_value(8)?);
-    (first >= 8 && (first - 8) % 32 == 0).then(|| (first - 8) / 32)
+    unpack_count(first)
+}
+
+/// The head's 10-bit definitions count: the low 5 bits are 8 + count / 32,
+/// the high 5 bits count % 32 (`8 + 32 x count` up to 31 definitions).
+/// Proved on Civil 3D surfaces of 2 to 255 build operations (#894).
+fn unpack_count(first: usize) -> Option<usize> {
+    Some((first & 31).checked_sub(8)? * 32 + (first >> 5))
 }
 
 /// Where the definitions start: the graph head (see
@@ -584,21 +903,54 @@ pub(super) fn definitions_at(data: &[u8], start: usize, end: usize) -> Option<us
 /// read as `RS 0x05A2` (0x04A2); 1 once a region reactor is attached
 /// (the tutorials' "EG" in Corridor-5b and Corridor-5c, the same record
 /// as Corridor-5a's but for that reference).
-fn marker(bits: &mut Bits) -> Option<usize> {
-    bits.raw_long()?;
-    usize::try_from(bits.bit_long()?).ok().filter(|n| *n <= bits.remaining())?;
-    (bits.bits_value(6)? == 0b10_0010 && matches!(bits.raw_short_byte()?, 4 | 5)).then_some(())?;
+fn marker(bits: &mut Bits<'_>) -> Option<usize> {
+    read_marker(bits, TrailerExpectation::Any)
+}
+
+enum TrailerExpectation {
+    Any,
+    AlternateCompactCount,
+    WideCount,
+}
+
+fn read_marker(bits: &mut Bits<'_>, expectation: TrailerExpectation) -> Option<usize> {
+    let header = bits.raw_long()?;
+    let reactors = usize::try_from(bits.bit_long()?).ok().filter(|n| *n <= bits.remaining())?;
+    let tag = (bits.bits_value(6)?, bits.raw_short_byte()?);
+    let extended_count = header == 0x01df_ffff && matches!(tag, (17, 130) | (20, 98));
+    let extended_reference = header == -1 && matches!(tag, (16, 18) | (16, 34));
+    let extended = match expectation {
+        TrailerExpectation::Any => extended_count || extended_reference,
+        TrailerExpectation::AlternateCompactCount => extended_count,
+        TrailerExpectation::WideCount => extended_reference && tag.1 == 18,
+    };
+    if reactors == 0 && extended {
+        // These layouts place the format byte before the word count.
+        (bits.raw_short_byte()? == 5).then_some(())?;
+    } else {
+        (matches!(expectation, TrailerExpectation::Any) && matches!(tag, (0b10_0010, 4 | 5))).then_some(())?;
+    }
     let k = usize::from(bits.raw_short_byte()?);
     bits.skip(16 * k)?;
     (b"MMS01".iter().all(|c| bits.raw_short_byte() == Some(*c))).then_some(bits.pos)
 }
 
 /// The definitions of a surface body, checked by the marker that follows.
+/// A surface in the no-definitions form reads an empty list (form
+/// [`DefinitionsForm::Empty`]), so `None` keeps meaning "not read".
 pub(super) fn definitions(data: &[u8], start: usize, end: usize) -> Option<Definitions> {
-    let mut bits = Bits::new(data, definitions_at(data, start, end)?, end);
-    let found = read_definitions(&mut bits)?;
+    let at = definitions_at(data, start, end)?;
+    let mut bits = Bits::new(data, at, end);
+    if let Some(found) = read_definitions(&mut bits).filter(|_| marker(&mut bits).is_some()) {
+        return Some(found);
+    }
+    if definitions_count(data, start, end).is_some() {
+        return None;
+    }
+    let mut bits = Bits::new(data, at, end);
+    bits.skip(111)?;
     marker(&mut bits)?;
-    Some(found)
+    Some(Definitions { list: Vec::new(), auto_rebuild: false, ranges: Vec::new(), ranges_at: None, form: DefinitionsForm::Empty })
 }
 
 /// Where the triangulation starts: after the definitions, or (a surface
@@ -702,115 +1054,50 @@ fn read_at(data: &[u8], pos: usize, end: usize) -> Option<(TinSurface, usize)> {
     ))
 }
 
-/// Join `(a, b)` segments sharing end keys into polylines of keys.
-fn chain<K: Copy + Eq + std::hash::Hash>(segments: &[(K, K)]) -> Vec<Vec<K>> {
-    use std::collections::HashMap;
-    let mut at: HashMap<K, Vec<usize>> = HashMap::new();
-    for (i, (a, b)) in segments.iter().enumerate() {
-        at.entry(*a).or_default().push(i);
-        at.entry(*b).or_default().push(i);
-    }
-    let mut used = vec![false; segments.len()];
-    let mut out = Vec::new();
-    // Open chains start at a key one segment touches; the rest are loops.
-    let mut starts: Vec<usize> = (0..segments.len())
-        .filter(|&i| at[&segments[i].0].len() == 1 || at[&segments[i].1].len() == 1)
-        .collect();
-    starts.extend(0..segments.len());
-    for first in starts {
-        if used[first] {
-            continue;
-        }
-        used[first] = true;
-        let (a, b) = segments[first];
-        let mut keys = if at[&a].len() == 1 { vec![a, b] } else { vec![b, a] };
-        loop {
-            let tail = *keys.last().unwrap();
-            let Some(&next) = at[&tail].iter().find(|&&i| !used[i]) else {
-                break;
-            };
-            used[next] = true;
-            let (p, q) = segments[next];
-            keys.push(if p == tail { q } else { p });
-        }
-        out.push(keys);
-    }
-    out
-}
-
-impl TinSurface {
-    fn drawn(&self, triangle: i32) -> bool {
-        triangle >= 0
-            && self
-                .triangles
-                .get(triangle as usize)
-                .is_some_and(TinTriangle::is_visible)
-    }
-
-    /// Outline of the drawn triangles: every edge without a drawn neighbor,
-    /// joined into loops.
-    pub fn boundary(&self) -> Vec<Vec<Vector3>> {
-        let mut edges = Vec::new();
-        for triangle in self.triangles.iter().filter(|t| t.is_visible()) {
-            for edge in 0..3 {
-                if !self.drawn(triangle.neighbors[edge]) {
-                    edges.push((triangle.vertices[edge], triangle.vertices[(edge + 1) % 3]));
-                }
-            }
-        }
-        chain(&edges)
-            .into_iter()
-            .map(|keys| keys.iter().map(|&v| self.vertices[v as usize].position).collect())
-            .collect()
-    }
-
-    /// Contour polylines at every multiple of `interval`, with their
-    /// elevation. A vertex exactly at a contour elevation counts as above it.
-    pub fn contours(&self, interval: f64) -> Vec<(f64, Vec<Vector3>)> {
-        use std::collections::HashMap;
-        if !(interval > 0.0) {
-            return Vec::new();
-        }
-        type Edge = (u32, u32);
-        let key = |a: u32, b: u32| (a.min(b), a.max(b));
-        let mut levels: HashMap<i64, Vec<(Edge, Edge)>> = HashMap::new();
-        for triangle in self.triangles.iter().filter(|t| t.is_visible()) {
-            let v = triangle.vertices;
-            let z = v.map(|i| self.vertices[i as usize].position.z);
-            let low = (z.iter().copied().fold(f64::INFINITY, f64::min) / interval).ceil() as i64;
-            let high = (z.iter().copied().fold(f64::NEG_INFINITY, f64::max) / interval).floor() as i64;
-            for level in low..=high {
-                let h = level as f64 * interval;
-                let crossed: Vec<Edge> = (0..3)
-                    .filter(|&e| (z[e] >= h) != (z[(e + 1) % 3] >= h))
-                    .map(|e| key(v[e], v[(e + 1) % 3]))
-                    .collect();
-                if let [a, b] = crossed[..] {
-                    levels.entry(level).or_default().push((a, b));
-                }
-            }
-        }
-        let mut out = Vec::new();
-        let mut ordered: Vec<_> = levels.into_iter().collect();
-        ordered.sort_by_key(|(level, _)| *level);
-        for (level, segments) in ordered {
-            let h = level as f64 * interval;
-            let at = |(a, b): Edge| {
-                let (p, q) = (self.vertices[a as usize].position, self.vertices[b as usize].position);
-                let t = (h - p.z) / (q.z - p.z);
-                Vector3::new(p.x + (q.x - p.x) * t, p.y + (q.y - p.y) * t, h)
-            };
-            for keys in chain(&segments) {
-                out.push((h, keys.into_iter().map(at).collect()));
-            }
-        }
-        out
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const NATIVE_TIN_31_DEFINITIONS: &[u8] = include_bytes!(
+        "../../../tests/fixtures/civil-tin-definition-count/tin-31-definitions.bin"
+    );
+    const NATIVE_TIN_32_DEFINITIONS: &[u8] = include_bytes!(
+        "../../../tests/fixtures/civil-tin-definition-count/tin-32-definitions.bin"
+    );
+
+    #[test]
+    fn reads_native_tin_definitions_across_the_31_operation_threshold() {
+        for (body, expected) in [
+            (NATIVE_TIN_31_DEFINITIONS, 31),
+            (NATIVE_TIN_32_DEFINITIONS, 32),
+        ] {
+            let mut bits = Bits::new(body, 0, body.len() * 8);
+            let definitions = read_definitions(&mut bits)
+                .unwrap_or_else(|| panic!("read all {expected} stored definitions"));
+            assert_eq!(definitions.list.len(), expected);
+            assert!(definitions.list.iter().all(|d| matches!(
+                d.operation,
+                TinOperation::Breaklines(TinBreaklineType::Standard, _)
+            )));
+            assert!(marker(&mut bits).is_some());
+        }
+    }
+
+    #[test]
+    fn finds_native_tin_mesh_after_extended_definitions() {
+        for (body, vertices, visible_triangles) in [
+            (NATIVE_TIN_31_DEFINITIONS, 97, 120),
+            (NATIVE_TIN_32_DEFINITIONS, 100, 124),
+        ] {
+            let end = body.len() * 8;
+            let mut bits = Bits::new(body, 0, end);
+            read_definitions(&mut bits).expect("read the mesh's preceding definitions");
+            let start = marker(&mut bits).expect("find the mesh marker after the definitions");
+            let (surface, _) = read_at(body, start, end).expect("read the native TIN mesh");
+            assert_eq!(surface.vertices.len(), vertices);
+            assert_eq!(surface.visible_triangles().count(), visible_triangles);
+        }
+    }
 
     fn bits_of(s: &str) -> Vec<u8> {
         let s: Vec<u8> = s.bytes().filter(|b| *b == b'0' || *b == b'1').collect();
@@ -820,10 +1107,10 @@ mod tests {
     /// The empty-surface shell of the tutorials' Surface-2.dwg ("EG"): the
     /// four bounding corners at the drawing extremes, no triangles.
     fn empty_shell() -> String {
-        let max = "1".repeat(48) + "11101111 01111111"; // RD f64::MAX (0x7FEF_FFFF_FFFF_FFFF)
+        let max = format!("{}11101111 01111111", "1".repeat(48)); // RD f64::MAX (0x7FEF_FFFF_FFFF_FFFF)
         let corner = |i: &str| match i {
             "0" => "10".to_string(),
-            i => format!("01 {:08b}", i.parse::<u8>().unwrap()),
+            _ => format!("01 {:08b}", i.parse::<u8>().unwrap()),
         };
         let vertex = format!("01000000 00000000 00000000 00000000 {} {max} {max} {max}", "1".repeat(32));
         format!(
@@ -885,7 +1172,13 @@ mod tests {
             let s = format!("00 {:06b} {} {tail} 1", n, format!("10 {range} ").repeat(n));
             let b = bits_of(&s);
             let mut bits = Bits::new(&b, 0, b.len() * 8);
-            assert_eq!(elevation_ranges(&mut bits), Some(n));
+            let ranges = elevation_ranges(&mut bits).expect("the ranges read");
+            assert_eq!(ranges.len(), n);
+            for r in &ranges {
+                assert_eq!(r.color(), Some(crate::types::Color::from_index(1)));
+                assert_eq!((r.min_elevation, r.max_elevation), (5.0, 13.0));
+                assert_eq!((r.area_2d, r.area_3d, r.triangles), (1600.0, 1627.5, 32));
+            }
             assert_eq!(bits.pos, s.chars().filter(|c| *c == '0' || *c == '1').count() - 1);
         }
     }
@@ -948,11 +1241,39 @@ mod tests {
     }
 
     #[test]
+    fn reads_kind_36_vertices_and_the_following_definition() {
+        let guid = "0".repeat(128);
+        let vertices = [1.25f64, -2.5, 3.0, 4.0, 5.0, -6.0];
+        let coordinates: String = vertices
+            .into_iter()
+            .flat_map(f64::to_le_bytes)
+            .map(|byte| format!("{byte:08b}"))
+            .collect();
+        // BL kind, flags and GUID length, GUID, BL named, BL vertex count, RD pairs.
+        let first = format!("0100100100 0100001001 0100010000 {guid} 10 0100000011 {coordinates}");
+        let next = format!("10 0100001001 0100010000 {guid} 10");
+        let data = bits_of(&format!("{first} {next}"));
+        let end = first.bytes().chain(next.bytes()).filter(|b| matches!(b, b'0' | b'1')).count();
+        let mut bits = Bits::new(&data, 0, end);
+
+        assert_eq!(
+            read_operation(&mut bits).unwrap().operation,
+            TinOperation::DeleteVertices(vec![Vector2::new(1.25, -2.5), Vector2::new(3.0, 4.0), Vector2::new(5.0, -6.0)])
+        );
+        assert_eq!(bits.pos, end - 152);
+        assert_eq!(read_operation(&mut bits).unwrap().operation, TinOperation::PointGroup);
+        assert_eq!(bits.pos, end);
+    }
+
+    #[test]
     fn reads_a_raise_and_a_kind_40_then_stops_at_an_unknown_kind() {
         // BL 17, BL 9, BL 16, GUID, BL 0, BD 1.5; BL 40, BL 9, BL 16, GUID,
         // BL 0, BL 1; then BL 41, BL 9, BL 16.
         let guid = "0".repeat(128);
-        let raise = format!("0100010001 0100001001 0100010000 {guid} 10 00{}", "0".repeat(48) + "1111100000111111");
+        let raise = format!(
+            "0100010001 0100001001 0100010000 {guid} 10 00{}1111100000111111",
+            "0".repeat(48)
+        );
         let kind_40 = format!("0100101000 0100001001 0100010000 {guid} 10 0100000001");
         let b = bits_of(&format!("{raise} {kind_40} 0100101001 0100001001 0100010000 {guid} 10 {}", "0".repeat(16)));
         let mut bits = Bits::new(&b, 0, b.len() * 8);
@@ -961,6 +1282,121 @@ mod tests {
         assert_eq!(read_operation(&mut bits).unwrap().operation, TinOperation::Kind40(1));
         assert_eq!(bits.pos, 2 * (30 + 128 + 2) + 66 + 10);
         assert!(read_operation(&mut bits).is_none());
+    }
+
+    fn legacy_test_trailer(flags: u8, layout: u8) -> Vec<u8> {
+        [0xff, 0xff, 0xdf, 0x01, 0x80 | flags, layout, 5, 6]
+            .into_iter()
+            .chain([0; 12])
+            .chain(*b"MMS01")
+            .collect()
+    }
+
+    #[test]
+    fn reads_extended_marker_metadata_for_legacy_tin_definitions() {
+        for (flags, layout) in [(17, 130), (20, 98)] {
+            let mut bytes = legacy_test_trailer(flags, layout);
+            let end = bytes.len() * 8;
+            assert_eq!(marker(&mut Bits::new(&bytes, 0, end)), Some(end));
+
+            bytes[7] = 5;
+            assert!(marker(&mut Bits::new(&bytes, 0, end)).is_none());
+        }
+    }
+
+    #[test]
+    fn reads_extended_marker_with_an_all_ones_header() {
+        for (layout, words) in [(0x12, 6), (0x22, 2)] {
+            let bytes: Vec<u8> = [0xff, 0xff, 0xff, 0xff, 0x90, layout, 5, words]
+                .into_iter()
+                .chain(vec![0; 2 * usize::from(words)])
+                .chain(*b"MMS01")
+                .collect();
+            let end = bytes.len() * 8;
+            assert_eq!(marker(&mut Bits::new(&bytes, 0, end)), Some(end));
+        }
+    }
+
+    #[test]
+    fn reads_legacy_count_with_a_validated_definition_trailer() {
+        let guid = "0".repeat(128);
+        let definition = format!("10 0100001001 0100010000 {guid} 10");
+        let trailer: String = legacy_test_trailer(20, 98).into_iter()
+            .map(|byte| format!("{byte:08b}"))
+            .collect();
+        let body = format!(
+            "0011010010 00000010 00000010 10100000 10 10 00 00001100 10000000 1 {} {}1000 {trailer}",
+            definition.repeat(70),
+            "0".repeat(34),
+        );
+        let bytes = bits_of(&body);
+        let end = body.bytes().filter(|b| matches!(b, b'0' | b'1')).count();
+        let mut bits = Bits::new(&bytes, 0, end);
+
+        let found = read_definitions(&mut bits).expect("read the legacy count");
+        assert_eq!(found.list.len(), 70);
+        assert!(found.list.iter().all(|d| d.operation == TinOperation::PointGroup));
+        assert_eq!(marker(&mut bits), Some(end));
+    }
+
+    /// From 256 definitions the head's counts take the BL's 32-bit form
+    /// (#1417); `read_definitions` starts five bits into the first one,
+    /// where `definitions_at` leaves it.
+    #[test]
+    fn reads_256_definitions_from_the_long_count() {
+        let long = |n: i32| format!("00{}", n.to_le_bytes().iter().map(|b| format!("{b:08b}")).collect::<String>());
+        let definition = format!("10 0100001001 0100010000 {} 10", "0".repeat(128));
+        let body = format!(
+            "00000001 {} {} 0100000001 0100000001 0100000001 10 0100010010 {} {}1000",
+            long(256),
+            long(256),
+            definition.repeat(256),
+            "0".repeat(34),
+        );
+        let end = body.bytes().filter(|b| matches!(b, b'0' | b'1')).count();
+        let bytes = bits_of(&body);
+        let mut bits = Bits::new(&bytes, 13, end);
+        let found = read_definitions(&mut bits).expect("read the long count");
+        assert_eq!(found.list.len(), 256);
+        assert_eq!(found.form, DefinitionsForm::LongCount);
+        assert_eq!(bits.pos, end);
+    }
+
+    #[test]
+    fn reads_wide_definition_count_before_an_extended_trailer() {
+        let count = 1536_i32;
+        let count_bits: String = count.to_le_bytes().into_iter().map(|byte| format!("{byte:08b}")).collect();
+        let head = format!("0000000000 10100000 00000000 00000 {count_bits} 0100000010 0100000001 0100000001 10 0100000001");
+        let definition = format!("10 0100001001 0100010000 {} 10", "0".repeat(128));
+        let trailer: String = [0xff, 0xff, 0xff, 0xff, 0x90, 0x12, 5, 6].into_iter()
+            .chain([0; 12]).chain(*b"MMS01")
+            .map(|byte| format!("{byte:08b}")).collect();
+        let body = format!("{head} {} {}1000 {trailer}", definition.repeat(count as usize), "0".repeat(34));
+        let end = body.bytes().filter(|byte| matches!(byte, b'0' | b'1')).count();
+        let bytes = bits_of(&body);
+        let mut bits = Bits::new(&bytes, 0, end);
+        let found = read_definitions(&mut bits).expect("read the wide count");
+        assert_eq!(found.list.len(), count as usize);
+        assert!(found.list.iter().all(|d| d.operation == TinOperation::PointGroup));
+        assert_eq!(marker(&mut bits), Some(end));
+        assert!(read_definitions(&mut Bits::new(&bytes, 0, end - 1)).is_none());
+
+        let wrong_count = format!("0000000000 10100000 00000000 00000 {}",
+            (count + 1).to_le_bytes().into_iter().map(|byte| format!("{byte:08b}")).collect::<String>());
+        let broken = bits_of(&body.replacen(&format!("0000000000 10100000 00000000 00000 {count_bits}"), &wrong_count, 1));
+        assert!(read_definitions(&mut Bits::new(&broken, 0, end)).is_none());
+    }
+
+    #[test]
+    fn compact_reference_requires_agreeing_filenames_and_decimal_suffixes() {
+        let mut strings = ["", "", "../Terrain.dwg", "AeccDbSurfaceTin", "Old/Terrain.dwg:Survey",
+            "Survey (2) (1)", "Description", ""].map(String::from);
+        assert_eq!(compact_reference_name(&strings), Some("Survey (2) (1)"));
+        strings[2] = "../Different.dwg".to_owned();
+        assert_eq!(compact_reference_name(&strings), None);
+        strings[2] = "../Terrain.dwg".to_owned();
+        strings[5] = "Survey (2) (west)".to_owned();
+        assert_eq!(compact_reference_name(&strings), None);
     }
 
     #[test]

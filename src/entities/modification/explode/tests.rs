@@ -1,5 +1,4 @@
 use super::*;
-use crate::types::Vector2;
 
 #[test]
 fn test_atomic_entities_return_empty() {
@@ -151,7 +150,7 @@ fn test_explode_polyline2d_sits_at_its_elevation() {
 fn test_explode_hatch_clockwise_elliptic_edge_uses_geometric_parameters() {
     let mut path = BoundaryPath::new();
     path.edges.push(BoundaryEdge::EllipticArc(
-        crate::entities::hatch::EllipticArcEdge {
+        EllipticArcEdge {
             center: Vector2::ZERO,
             major_axis_endpoint: Vector2::new(4.0, 0.0),
             minor_axis_ratio: 0.5,
@@ -367,6 +366,24 @@ fn test_native_multileader_text_uses_polyline_arrow_and_shaft() {
 }
 
 #[test]
+fn test_explode_multileader_text_keeps_the_side_it_hangs_from() {
+    use crate::entities::TextAttachmentPointType as Held;
+    use crate::entities::AttachmentPoint as Drawn;
+    for (held, drawn) in [(Held::TopLeft, Drawn::TopLeft), (Held::TopRight, Drawn::TopRight)] {
+        let mut ml = callout(&[Vector3::ZERO]);
+        ml.context.has_text_contents = true;
+        ml.context.text_string = "NOTE".to_string();
+        ml.context.text_attachment_point = held;
+        let parts = EntityType::MultiLeader(Box::new(ml)).explode();
+        let attached = parts.iter().find_map(|part| match part {
+            EntityType::MText(mtext) => Some(mtext.attachment_point),
+            _ => None,
+        });
+        assert_eq!(attached, Some(drawn));
+    }
+}
+
+#[test]
 fn test_explode_multileader_does_not_repeat_the_connection_point() {
     let mut ml = callout(&[Vector3::ZERO]);
     ml.context.arrowhead_size = 0.0;
@@ -543,7 +560,7 @@ fn test_explode_mtext_paragraphs_and_formatting() {
     // second line one line spacing (5/3 of the height) lower
     let y = |i: usize| match &parts[i] {
         EntityType::Text(t) => t.insertion_point.y,
-        _ => unreachable!(),
+        _ => panic!("every part is a text"),
     };
     assert!((y(0) - y(1) - 2.0 * 5.0 / 3.0).abs() < 1e-9);
 }
@@ -705,7 +722,7 @@ fn test_explode_dimension() {
 
 #[test]
 fn test_explode_region_preserves_acis_analytic_edges() {
-    let sat = crate::entities::acis::primitives::build_cylinder([0.0, 0.0, 0.0], 2.0, 3.0);
+    let sat = acis::primitives::build_cylinder([0.0, 0.0, 0.0], 2.0, 3.0);
     let region = Region::from_sat(&sat.to_sat_string());
     let parts = EntityType::Region(region).explode();
     let circles: Vec<_> = parts
@@ -789,7 +806,7 @@ fn test_explode_dimension_uses_dimstyle_geometry_and_formatting() {
     dimension.base.text_middle_point = Vector3::new(5.0, 5.0, 0.0);
     dimension.base.style_name = "CUSTOM".to_owned();
 
-    let mut style = crate::tables::DimStyle::new("CUSTOM");
+    let mut style = DimStyle::new("CUSTOM");
     style.dimscale = 1.0;
     style.dimasz = 1.0;
     style.dimexo = 1.0;
@@ -798,7 +815,9 @@ fn test_explode_dimension_uses_dimstyle_geometry_and_formatting() {
     style.dimtxt = 3.0;
     style.dimlfac = 2.0;
     style.dimdec = 1;
+    style.dimtad = 0; // text on the line, breaking it
     style.dimpost = "<> mm".to_owned();
+    style.dimzin = 0; // keep the trailing zero
 
     let parts = explode_dimension_with_style(&Dimension::Linear(dimension), Some(&style));
     let lines = line_ends(&parts);
@@ -822,8 +841,10 @@ fn test_explode_dimension_uses_dimstyle_geometry_and_formatting() {
 
     let arrows = solids(&parts);
     assert_eq!(arrows.len(), 2);
-    let arrow_base = (arrows[0].second_corner + arrows[0].third_corner) * 0.5;
-    assert!((arrows[0].first_corner.distance(&arrow_base) - 1.0).abs() < 1e-12);
+    // The base corners first, the tip third and fourth, as ACAD lists them.
+    let arrow_base = (arrows[0].first_corner + arrows[0].second_corner) * 0.5;
+    assert_eq!(arrows[0].third_corner, arrows[0].fourth_corner);
+    assert!((arrows[0].third_corner.distance(&arrow_base) - 1.0).abs() < 1e-12);
     let text = parts
         .iter()
         .find_map(|part| match part {
@@ -842,7 +863,7 @@ fn test_explode_dimension_dimstyle_suppression_and_text_blank() {
     dimension.definition_point = Vector3::new(0.0, 5.0, 0.0);
     dimension.base.text_middle_point = Vector3::new(5.0, 5.0, 0.0);
     dimension.base.set_text_override(Some(" ".to_owned()));
-    let mut style = crate::tables::DimStyle::new("CUSTOM");
+    let mut style = DimStyle::new("CUSTOM");
     style.dimse1 = true;
     style.dimse2 = true;
     style.dimsd1 = true;
@@ -858,7 +879,7 @@ fn test_explode_dimension_dimstyle_suppression_and_text_blank() {
 #[test]
 fn test_document_explode_dimension_resolves_named_dimstyle() {
     let mut document = crate::document::CadDocument::new();
-    let mut style = crate::tables::DimStyle::new("DOC_STYLE");
+    let mut style = DimStyle::new("DOC_STYLE");
     style.dimtxt = 4.0;
     style.dimdec = 0;
     style.dimlfac = 3.0;
@@ -940,7 +961,7 @@ fn test_explode_polyface_low_vertex_faces() {
 
 #[test]
 fn test_explode_box_solid_into_planar_regions() {
-    let sat = crate::entities::acis::primitives::build_box([0.0, 0.0, 0.0], 10.0, 10.0, 10.0);
+    let sat = acis::primitives::build_box([0.0, 0.0, 0.0], 10.0, 10.0, 10.0);
     let solid = Solid3D::from_sat(&sat.to_sat_string());
     let parts = EntityType::Solid3D(solid).explode();
     assert_eq!(parts.len(), 6);
@@ -951,7 +972,7 @@ fn test_explode_box_solid_into_planar_regions() {
 
 #[test]
 fn test_explode_curved_cylinder_into_surface_and_planar_regions() {
-    let sat = crate::entities::acis::primitives::build_cylinder([0.0, 0.0, 0.0], 2.0, 3.0);
+    let sat = acis::primitives::build_cylinder([0.0, 0.0, 0.0], 2.0, 3.0);
     let solid = Solid3D::from_sat(&sat.to_sat_string());
     let parts = EntityType::Solid3D(solid).explode();
     assert_eq!(
@@ -1076,11 +1097,12 @@ fn test_document_explode_dimension_resolves_dimstyle() {
     use crate::document::CadDocument;
 
     let mut document = CadDocument::new();
-    let mut style = crate::tables::DimStyle::new("CUSTOM");
+    let mut style = DimStyle::new("CUSTOM");
     style.dimlfac = 2.0;
     style.dimdec = 1;
     style.dimtxt = 3.0;
     style.dimpost = "<> mm".to_string();
+    style.dimzin = 0; // keep the trailing zero
     document.dim_styles.add(style).unwrap();
 
     let mut dimension = DimensionLinear::horizontal(Vector3::ZERO, Vector3::new(10.0, 0.0, 0.0));

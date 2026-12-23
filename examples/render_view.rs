@@ -1,8 +1,8 @@
 //! Pan and zoom a small drawing. Camera changes edit [`View`] only.
 //!
 //! ```text
-//! cargo run --example render_view --features render
-//! cargo run --example render_view --features render -- target/entity-atlas/AC1032/entity_atlas_AC1032_dwg.dwg
+//! cargo run --example render_view --features gpu
+//! cargo run --example render_view --features gpu -- target/entity-atlas/AC1032/entity_atlas_AC1032_dwg.dwg
 //! ```
 //!
 //! Click an entity to select it. Drag with the left button to pan, and scroll
@@ -143,7 +143,7 @@ impl Gpu {
     fn new(window: Arc<Window>, doc: &CadDocument, options: &CompileOptions) -> Self {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let surface = instance
-            .create_surface(window.clone())
+            .create_surface(Arc::clone(&window))
             .expect("create surface");
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             compatible_surface: Some(&surface),

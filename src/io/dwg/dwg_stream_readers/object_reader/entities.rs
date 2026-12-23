@@ -222,6 +222,7 @@ pub struct MTextData {
     pub background_scale: f64,
     pub background_color: Color,
     pub background_transparency: i32,
+    pub frame_fill_properties: bool,
     pub is_annotative: bool,
     pub column_type: i16,
     pub column_count: i32,
@@ -352,7 +353,7 @@ pub fn read_light(reader: &mut DwgMergedReader, photometric_mode: bool) -> Light
     let shadow_map_size = reader.read_bit_short();
     let shadow_map_softness = reader.read_byte();
 
-    let photometric_data = if photometric_mode && reader.read_bit() {
+    let photometric_data = (photometric_mode && reader.read_bit()).then(|| {
         let has_web_file = reader.read_bit();
         let web_file = reader.read_variable_text();
         let physical_intensity_method = reader.read_bit_short();
@@ -375,7 +376,7 @@ pub fn read_light(reader: &mut DwgMergedReader, photometric_mode: bool) -> Light
             *angle = reader.read_bit_double();
         }
         let glyph_display_type = reader.read_bit_short();
-        Some(LightPhotometricData {
+        LightPhotometricData {
             has_web_file,
             web_file,
             physical_intensity_method,
@@ -395,10 +396,8 @@ pub fn read_light(reader: &mut DwgMergedReader, photometric_mode: bool) -> Light
             web_flux,
             web_angles,
             glyph_display_type,
-        })
-    } else {
-        None
-    };
+        }
+    });
     LightData {
         class_version,
         name,
@@ -565,11 +564,8 @@ pub fn read_geo_position_marker(
     let mtext_visible = reader.read_bit();
     let text_alignment = reader.read_byte();
     let enable_frame_text = reader.read_bit();
-    let embedded_mtext = if enable_frame_text {
-        Some(read_embedded_mtext(reader, version, dxf_version))
-    } else {
-        None
-    };
+    let embedded_mtext =
+        enable_frame_text.then(|| read_embedded_mtext(reader, version, dxf_version));
     GeoPositionMarkerReadData {
         data: GeoPositionMarkerData {
             class_version,
@@ -932,6 +928,23 @@ pub(crate) fn read_proxy_payload(
     crate::objects::ProxyPayload,
     Vec<crate::objects::ProxyObjectReference>,
 ) {
+    let (payload, text, object_ids, _) = read_proxy_payload_formed(reader, current_handle);
+    (payload, text, object_ids)
+}
+
+/// [`read_proxy_payload`] with the form each object reference's bytes used
+/// (see [`crate::io::dwg::dwg_reference_type::HandleRefForm`]), parallel to
+/// the returned references. A reference the reader cannot interpret carries
+/// no form.
+pub(crate) fn read_proxy_payload_formed(
+    reader: &mut DwgMergedReader,
+    current_handle: u64,
+) -> (
+    crate::objects::ProxyPayload,
+    crate::objects::ProxyPayload,
+    Vec<crate::objects::ProxyObjectReference>,
+    Vec<Option<crate::io::dwg::dwg_reference_type::HandleRefForm>>,
+) {
     let object_data_bits = reader.main_remaining_bits() as u32;
     let mut object_data = vec![0u8; object_data_bits.div_ceil(8) as usize];
     let whole = object_data_bits as usize / 8;
@@ -950,6 +963,7 @@ pub(crate) fn read_proxy_payload(
         }
     }
     let mut object_ids = Vec::new();
+    let mut object_id_forms = Vec::new();
     // R2010+ records carry the exact handle-stream length in the object
     // framing. The backing byte slice is rounded up, so using its full
     // length would interpret padding bits as another object reference.
@@ -962,7 +976,7 @@ pub(crate) fn read_proxy_payload(
     let mut handle_remaining = handle_bits.min(handle_start);
     while handle_remaining >= 8 {
         let before = reader.handle_remaining_bits();
-        let (handle, reference_type) = reader.read_handle_reference(current_handle);
+        let (handle, reference_type, form) = reader.read_handle_reference_formed(current_handle);
         let consumed = before.saturating_sub(reader.handle_remaining_bits());
         if consumed <= 0 || consumed > handle_remaining {
             break;
@@ -989,11 +1003,13 @@ pub(crate) fn read_proxy_payload(
             handle: Handle::from(handle),
             kind,
         });
+        object_id_forms.push(form);
     }
     (
         crate::objects::ProxyPayload::from_bits(&object_data, object_data_bits),
         crate::objects::ProxyPayload::from_bits(&text_data, text_data_bits),
         object_ids,
+        object_id_forms,
     )
 }
 
@@ -1801,6 +1817,7 @@ fn read_mtext_layout(
         background_scale,
         background_color,
         background_transparency,
+        frame_fill_properties: frame_fill_properties && (background_flags & 0x11) == 0x10,
         is_annotative,
         column_type,
         column_count,
@@ -1945,7 +1962,8 @@ pub fn read_tolerance(reader: &mut DwgMergedReader, version: DwgVersion) -> Tole
             reader.read_bit_double(),
         )
     } else {
-        (0, 0.18, 0.09)
+        // R2000 and later store neither: the dimension style rules.
+        (0, 0.0, 0.0)
     };
 
     let insertion_point = reader.read_3bit_double();
@@ -2164,7 +2182,7 @@ pub struct HatchData {
     pub gradient_shift: f64,
     pub gradient_single_color: bool,
     pub gradient_tint: f64,
-    pub gradient_colors: Vec<(f64, crate::types::Color, Option<String>, Option<String>)>,
+    pub gradient_colors: Vec<(f64, Color, Option<String>, Option<String>)>,
     pub gradient_name: String,
     pub elevation: f64,
     pub normal: Vector3,
@@ -2221,7 +2239,7 @@ pub struct ViewportData {
     pub default_lighting_type: u8,
     pub brightness: f64,
     pub contrast: f64,
-    pub ambient_color: crate::types::Color,
+    pub ambient_color: Color,
 }
 
 #[derive(Debug, Clone)]
@@ -2240,7 +2258,7 @@ pub struct Polyline2DData {
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Vertex2DData {
-    pub handle: crate::types::Handle,
+    pub handle: Handle,
     pub flags: u8,
     pub x: f64,
     pub y: f64,
@@ -2263,7 +2281,7 @@ pub struct Polyline3DData {
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Vertex3DData {
-    pub handle: crate::types::Handle,
+    pub handle: Handle,
     pub flags: u8,
     pub position: Vector3,
 }
@@ -2360,6 +2378,8 @@ pub struct AttributeCommonData {
     pub att_version: u8,
     pub att_type: u8,
     pub embedded_mtext: Option<MTextData>,
+    /// The single-line value as stored, before a multiline attribute's MTEXT replaces it.
+    pub single_line_value: Option<String>,
     pub tag: String,
     /// ATTDEF prompt string. Empty for ATTRIB entities (the stream carries no
     /// prompt for an attribute instance — it lives on the definition).
@@ -2994,8 +3014,9 @@ pub fn read_viewport(
         0
     };
 
-    // Status/UCS data (read for all versions)
-    let frozen_layer_count = reader.read_bit_long();
+    // Status/UCS data (read for all versions). The frozen layer handles
+    // follow in the handle stream, so the count is checked like any other.
+    let frozen_layer_count = reader.read_count();
     let status_flags = reader.read_bit_long();
     let style_sheet = reader.read_variable_text();
     let render_mode = reader.read_byte();
@@ -3021,7 +3042,7 @@ pub fn read_viewport(
             let ambient = reader.read_cm_color();
             (dl, dlt, br, co, ambient)
         } else {
-            (false, 0, 0.0, 0.0, crate::types::Color::from_index(0))
+            (false, 0, 0.0, 0.0, Color::from_index(0))
         };
 
     ViewportData {
@@ -3107,7 +3128,7 @@ pub fn read_vertex2d(reader: &mut DwgMergedReader, version: DwgVersion) -> Verte
     };
     let tangent_dir = reader.read_bit_double();
     Vertex2DData {
-        handle: crate::types::Handle::NULL,
+        handle: Handle::NULL,
         flags,
         x,
         y,
@@ -3139,7 +3160,7 @@ pub fn read_vertex3d(reader: &mut DwgMergedReader) -> Vertex3DData {
     let flags = reader.read_byte();
     let position = reader.read_3bit_double();
     Vertex3DData {
-        handle: crate::types::Handle::NULL,
+        handle: Handle::NULL,
         flags,
         position,
     }
@@ -3158,7 +3179,7 @@ pub fn read_polyface_mesh(reader: &mut DwgMergedReader, version: DwgVersion) -> 
 
 /// Face record data from OBJ_VERTEX_PFACE_FACE (type 14).
 pub struct PfaceFaceData {
-    pub handle: crate::types::Handle,
+    pub handle: Handle,
     pub index1: i16,
     pub index2: i16,
     pub index3: i16,
@@ -3173,7 +3194,7 @@ pub fn read_pface_face(reader: &mut DwgMergedReader) -> PfaceFaceData {
     let index3 = reader.read_bit_short();
     let index4 = reader.read_bit_short();
     PfaceFaceData {
-        handle: crate::types::Handle::NULL,
+        handle: Handle::NULL,
         index1,
         index2,
         index3,
@@ -3590,7 +3611,7 @@ fn read_border(reader: &mut DwgMergedReader) -> CellBorder {
     // Linked/formatted table data always carries the full CMTC payload,
     // including when the object is down-saved into an AC1014/AC1015 file.
     border.color = reader.read_cm_true_color();
-    border.line_weight = crate::types::LineWeight::from_value(reader.read_bit_long() as i16);
+    border.line_weight = LineWeight::from_value(reader.read_bit_long() as i16);
     let line_type = reader.read_handle();
     border.line_type_handle = (line_type != 0).then(|| Handle::from(line_type));
     border.invisible = reader.read_bit_long() != 0;
@@ -4015,7 +4036,7 @@ fn read_table_cell_data(
                 border.color = reader.read_cm_true_color();
             }
             if flags & (0x400 << edge) != 0 {
-                border.line_weight = crate::types::LineWeight::from_value(reader.read_bit_short());
+                border.line_weight = LineWeight::from_value(reader.read_bit_short());
             }
             if flags & (0x4000 << edge) != 0 {
                 border.invisible = reader.read_bit_short() != 0;
@@ -4522,6 +4543,7 @@ pub(crate) fn read_embedded_mtext(
         background_scale,
         background_color,
         background_transparency,
+        frame_fill_properties: false,
         is_annotative: !is_not_annotative,
         column_type,
         column_count,
@@ -4556,19 +4578,18 @@ pub fn read_attribute_definition(
     // A multiline attribute (mtext_type > 1) embeds a full MTEXT here; its text
     // is the real multiline default value, which the single-line field above
     // truncates to the first line.
-    let embedded_mtext = if att_type > 1 {
+    let mut single_line_value = None;
+    let embedded_mtext = (att_type > 1).then(|| {
         let mtext = read_embedded_mtext(reader, version, dxf_version);
         let annotative_data_size = reader.read_bit_short();
         if annotative_data_size > 0 {
-            let _ = reader.read_bytes(annotative_data_size as usize);
+            reader.read_bytes(annotative_data_size as usize);
             let _application = reader.read_handle();
             let _unknown = reader.read_bit_short();
         }
-        text_data.value = mtext.value.clone();
-        Some(mtext)
-    } else {
-        None
-    };
+        single_line_value = Some(std::mem::replace(&mut text_data.value, mtext.value.clone()));
+        mtext
+    });
 
     let tag = reader.read_variable_text();
     let field_length = reader.read_bit_short();
@@ -4590,6 +4611,7 @@ pub fn read_attribute_definition(
         att_version,
         att_type,
         embedded_mtext,
+        single_line_value,
         tag,
         prompt,
         field_length,
@@ -4621,19 +4643,18 @@ pub fn read_attribute_entity(
     // A multiline attribute (mtext_type > 1) embeds a full MTEXT here; its text
     // is the real multiline value, which the single-line field above truncates
     // to the first line ("A" instead of "A\PB").
-    let embedded_mtext = if att_type > 1 {
+    let mut single_line_value = None;
+    let embedded_mtext = (att_type > 1).then(|| {
         let mtext = read_embedded_mtext(reader, version, dxf_version);
         let annotative_data_size = reader.read_bit_short();
         if annotative_data_size > 0 {
-            let _ = reader.read_bytes(annotative_data_size as usize);
+            reader.read_bytes(annotative_data_size as usize);
             let _application = reader.read_handle();
             let _unknown = reader.read_bit_short();
         }
-        text_data.value = mtext.value.clone();
-        Some(mtext)
-    } else {
-        None
-    };
+        single_line_value = Some(std::mem::replace(&mut text_data.value, mtext.value.clone()));
+        mtext
+    });
 
     let tag = reader.read_variable_text();
     let field_length = reader.read_bit_short();
@@ -4651,6 +4672,7 @@ pub fn read_attribute_entity(
         att_version,
         att_type,
         embedded_mtext,
+        single_line_value,
         tag,
         prompt: String::new(),
         field_length,
@@ -4789,7 +4811,7 @@ pub fn read_multileader(
     // value instead of acquiring unrelated synthetic defaults.
     if !version.r2010_plus() {
         let inherited_path_type = MultiLeaderPathType::from(path_type);
-        let inherited_line_weight = crate::types::LineWeight::from_value(line_weight as i16);
+        let inherited_line_weight = LineWeight::from_value(line_weight as i16);
         let inherited_line_type_handle =
             (line_type_handle != 0).then(|| Handle::from(line_type_handle));
         let inherited_arrowhead_handle =
@@ -4815,7 +4837,7 @@ pub fn read_multileader(
             let is_default = reader.read_bit();
             let handle = reader.read_handle();
             arrowhead_overrides.push(MultiLeaderArrowheadOverride {
-                index: index as i32,
+                index,
                 is_default,
                 arrowhead_handle: (handle != 0).then(|| Handle::from(handle)),
             });
@@ -4834,11 +4856,7 @@ pub fn read_multileader(
         let index = reader.read_bit_short();
         let width = reader.read_bit_double();
         block_attributes.push(BlockAttribute {
-            attribute_definition_handle: if def_handle != 0 {
-                Some(Handle::from(def_handle))
-            } else {
-                None
-            },
+            attribute_definition_handle: (def_handle != 0).then(|| Handle::from(def_handle)),
             text,
             index,
             width,
@@ -5095,11 +5113,7 @@ fn read_multileader_annotation_context_body(
         text_string = reader.read_variable_text();
         text_normal = reader.read_3bit_double();
         let ts_handle = reader.read_handle();
-        text_style_handle = if ts_handle != 0 {
-            Some(Handle::from(ts_handle))
-        } else {
-            None
-        };
+        text_style_handle = (ts_handle != 0).then(|| Handle::from(ts_handle));
         text_location = reader.read_3bit_double();
         text_direction = reader.read_3bit_double();
         text_rotation = reader.read_bit_double();
@@ -5177,11 +5191,7 @@ fn read_multileader_annotation_context_body(
 
         if has_block_contents {
             let bh = reader.read_handle();
-            block_content_handle = if bh != 0 {
-                Some(Handle::from(bh))
-            } else {
-                None
-            };
+            block_content_handle = (bh != 0).then(|| Handle::from(bh));
             block_content_normal = reader.read_3bit_double();
             block_content_location = reader.read_3bit_double();
             block_content_scale = reader.read_3bit_double();
@@ -5378,7 +5388,7 @@ fn read_leader_line(reader: &mut DwgMergedReader, version: DwgVersion) -> Leader
     // BD-zero code, not a 66-bit double, so the annotation context stays the
     // length ACAD's R2018 reader expects (a non-zero default over-runs it →
     // eDwgObjectImproperlyRead).
-    let mut line_weight = crate::types::LineWeight::ByBlock;
+    let mut line_weight = LineWeight::ByBlock;
     let mut arrowhead_size = 0.0;
     let mut arrowhead_handle: Option<Handle> = None;
     let mut override_flags = LeaderLinePropertyOverrideFlags::NONE;
@@ -5395,20 +5405,12 @@ fn read_leader_line(reader: &mut DwgMergedReader, version: DwgVersion) -> Leader
         });
         line_color = reader.read_cm_color();
         let lt_handle = reader.read_handle();
-        line_type_handle = if lt_handle != 0 {
-            Some(Handle::from(lt_handle))
-        } else {
-            None
-        };
+        line_type_handle = (lt_handle != 0).then(|| Handle::from(lt_handle));
         let lw = reader.read_bit_long();
-        line_weight = crate::types::LineWeight::from_value(lw as i16);
+        line_weight = LineWeight::from_value(lw as i16);
         arrowhead_size = reader.read_bit_double();
         let ah_handle = reader.read_handle();
-        arrowhead_handle = if ah_handle != 0 {
-            Some(Handle::from(ah_handle))
-        } else {
-            None
-        };
+        arrowhead_handle = (ah_handle != 0).then(|| Handle::from(ah_handle));
         override_flags =
             LeaderLinePropertyOverrideFlags::from_bits_retain(reader.read_bit_long() as u32);
     }
@@ -5773,7 +5775,7 @@ fn read_acis_entity_impl(
                     sab_data,
                     is_binary,
                     version: acis_version,
-                    point: crate::types::Vector3::ZERO,
+                    point: Vector3::ZERO,
                     has_history: false,
                     isolines: 0,
                     wireframe_data_present: false,
@@ -6261,7 +6263,6 @@ pub fn read_surface(
 /// 3BD points…, B transform_present [+ axes/translation/scale/flags].
 /// The wireframe block of an ACIS entity: the point, the isolines, the wires
 /// and the silhouettes. `wide_color` reads each wire colour as a BL.
-#[allow(clippy::type_complexity)]
 fn read_wireframe(
     reader: &mut DwgMergedReader,
     version: DwgVersion,
@@ -6388,8 +6389,6 @@ fn read_wire(reader: &mut DwgMergedReader, wide_color: bool) -> Wire {
 mod tests {
     use super::*;
     use crate::io::dwg::dwg_stream_writers::merged_writer::DwgMergedWriter;
-    use crate::io::dwg::dwg_version::DwgVersion;
-    use crate::types::DxfVersion;
 
     /// The round-trip data of a network surface as a drawing saved before
     /// AC1027 keeps it: BS u, BS v, RC 0, then the lofted class data (here
@@ -6729,6 +6728,7 @@ mod tests {
                 assert_eq!(a.text_data.style_handle, 0x6ae0);
                 assert_eq!(a.embedded_mtext.unwrap().style_handle, 0x6ae1);
                 assert_eq!(a.text_data.value, "first line\\Psecond line");
+                assert_eq!(a.single_line_value.as_deref(), Some("first line"));
                 assert_eq!(a.tag, "TITLE");
                 assert!(a.lock_position);
                 assert_eq!(a.prompt, if definition { "Enter title" } else { "" });
@@ -7114,7 +7114,7 @@ mod tests {
                         "{dxf:?} shift {shift} size {size}"
                     );
                     assert_eq!(reader.main_remaining_bits(), 0);
-                    assert!(reader.check_error().is_ok());
+                    reader.check_error().unwrap();
                 }
             }
         }
@@ -7312,14 +7312,65 @@ mod tests {
             assert_eq!(value.vertical_cell_margin, Some(0.0432), "{dxf:?}");
         }
     }
+
+    /// The fields of an R2004 VIEWPORT up to its frozen layer count, then
+    /// `count`, then the rest of the record.
+    fn viewport_record(count: i32) -> DwgMergedReader {
+        make_reader(DwgVersion::AC18, DxfVersion::AC1018, |w| {
+            w.write_3bit_double(Vector3::ZERO); // center
+            w.write_bit_double(10.0); // width
+            w.write_bit_double(10.0); // height
+            w.write_3bit_double(Vector3::ZERO); // view target
+            w.write_3bit_double(Vector3::new(0.0, 0.0, 1.0)); // view direction
+            for _ in 0..6 {
+                // twist, view height, lens, front and back clip, snap angle
+                w.write_bit_double(0.0);
+            }
+            for _ in 0..4 {
+                // view center, snap base, snap spacing, grid spacing
+                w.write_2raw_double(Vector2::new(0.0, 0.0));
+            }
+            w.write_bit_short(100); // circle sides
+            w.write_bit_long(count); // frozen layer count
+            w.write_bit_long(0); // status flags
+            w.write_variable_text(""); // style sheet
+            w.write_byte(0); // render mode
+            w.write_bit(false); // UCS at origin
+            w.write_bit(false); // UCS per viewport
+            for _ in 0..3 {
+                // UCS origin, x axis, y axis
+                w.write_3bit_double(Vector3::ZERO);
+            }
+            w.write_bit_double(0.0); // UCS elevation
+            w.write_bit_short(0); // UCS ortho type
+            w.write_bit_short(0); // shade plot mode
+        })
+    }
+
+    #[test]
+    fn a_viewport_frozen_layer_count_within_the_record_reads() {
+        let mut reader = viewport_record(2);
+        let data = read_viewport(&mut reader, DwgVersion::AC18, DxfVersion::AC1018);
+        assert_eq!(data.frozen_layer_count, 2);
+        assert!(!reader.has_error());
+    }
+
+    /// A count larger than the bits the record has left is damaged: the
+    /// document builder would otherwise read that many handles past the
+    /// record's end (up to two billion).
+    #[test]
+    fn a_viewport_frozen_layer_count_past_the_record_is_rejected() {
+        let mut reader = viewport_record(2_000_000_000);
+        let data = read_viewport(&mut reader, DwgVersion::AC18, DxfVersion::AC1018);
+        assert_eq!(data.frozen_layer_count, 0);
+        assert!(reader.has_error());
+    }
 }
 
 #[cfg(test)]
 mod wire_transform_tests {
     use super::*;
     use crate::io::dwg::dwg_stream_writers::merged_writer::DwgMergedWriter;
-    use crate::io::dwg::dwg_version::DwgVersion;
-    use crate::types::DxfVersion;
 
     /// A 3DSOLID wire with a transform stores its scale as one BD, as
     /// AutoCAD writes it. Reading three BDs there ate the next wire's bits;

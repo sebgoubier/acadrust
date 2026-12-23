@@ -217,6 +217,7 @@ impl StationLabelGroup {
             guid: self.guid,
             word: self.word,
             bits: self.bits,
+            form_byte: None,
             class_word: self.class_word,
             labels: self.labels.clone(),
             settings: crate::classes::civil::labels::LabelGroupSettings {
@@ -267,8 +268,7 @@ pub fn add_valignment_station_label_group(
     if group.class_run.bits > group.class_run.bytes.len() * 8 {
         return Err(invalid("the class run's bit count exceeds its bytes"));
     }
-    if let Some(label) = group.labels.iter().find(|l| !l.overrides.is_empty() || !l.node.nested.is_empty()) {
-        let _ = label;
+    if group.labels.iter().any(|l| !l.overrides.is_empty() || !l.node.nested.is_empty()) {
         return Err(invalid("the station label group's labels carry overrides or nested labels — out of the recorded form"));
     }
     // A minor-station group points at its sibling station group — the
@@ -334,7 +334,7 @@ fn object(doc: &CadDocument, handle: Handle) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::classes::civil::{add_profile, add_profile_view, ensure_civil};
+    use crate::classes::civil::{add_profile, add_profile_view};
     use crate::io::dwg::{DwgReader, DwgWriter};
     use crate::types::{DxfVersion, Vector2};
 
@@ -349,7 +349,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("rt_valign_station_{tag}_{}.dwg", std::process::id()));
         DwgWriter::write_to_file(&path, doc).unwrap();
         let back = DwgReader::from_file(&path).unwrap().read().unwrap();
-        let _ = std::fs::remove_file(&path);
+        std::fs::remove_file(&path).unwrap();
         back
     }
 
@@ -407,7 +407,7 @@ mod tests {
     #[test]
     fn a_minor_group_points_at_its_sibling_station_group() {
         let (mut doc, prof, style, view) = stage();
-        let _ = doc.layers.add(crate::tables::Layer::new("C-PROF-TICK"));
+        doc.layers.add(crate::tables::Layer::new("C-PROF-TICK")).unwrap();
         let station = StationLabelGroup::new(StationLabelGroupKind::Station);
         let sh = add_valignment_station_label_group(&mut doc, prof, style, view, None, &station).unwrap();
         let minor = StationLabelGroup::new(StationLabelGroupKind::MinorStation);
@@ -453,21 +453,21 @@ mod tests {
         let al = crate::classes::civil::add_alignment(&mut doc, "AL-R", &[Vector2::new(0.0, 0.0), Vector2::new(600.0, 0.0)], None).unwrap();
         let group = StationLabelGroup::new(StationLabelGroupKind::Station);
         // An alignment is not a profile.
-        assert!(add_valignment_station_label_group(&mut doc, al, style, view, None, &group).is_err());
-        assert!(add_valignment_station_label_group(&mut doc, prof, style, view, Some("NO-SUCH"), &group).is_err());
+        add_valignment_station_label_group(&mut doc, al, style, view, None, &group).unwrap_err();
+        add_valignment_station_label_group(&mut doc, prof, style, view, Some("NO-SUCH"), &group).unwrap_err();
         let mut long = StationLabelGroup::new(StationLabelGroupKind::HAGeomPoint);
         long.class_run.bits = long.class_run.bytes.len() * 8 + 1;
-        assert!(add_valignment_station_label_group(&mut doc, prof, style, view, None, &long).is_err());
+        add_valignment_station_label_group(&mut doc, prof, style, view, None, &long).unwrap_err();
         // An overridden label: no corpus record of these classes carries
         // one, so the writer refuses (the reference form beyond the
         // recorded one cannot ship).
         let mut overridden = StationLabelGroup::new(StationLabelGroupKind::Station);
-        let mut label = crate::classes::civil::labels::LabelGroupLabel {
+        let mut label = LabelGroupLabel {
             node: crate::classes::civil::labels::LabelNode { keys: Vec::new(), head: (0, 0, 0), ids: Vec::new(), nested: Vec::new() },
             overrides: vec![crate::classes::civil::labels::LabelOverride { blocks: Vec::new() }],
         };
         label.node.head = (0, 0, 0);
         overridden.labels.push(label);
-        assert!(add_valignment_station_label_group(&mut doc, prof, style, view, None, &overridden).is_err());
+        add_valignment_station_label_group(&mut doc, prof, style, view, None, &overridden).unwrap_err();
     }
 }

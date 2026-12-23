@@ -1,4 +1,4 @@
-#![allow(clippy::field_reassign_with_default)] // Deliberate independent public-field mutations.
+#![expect(clippy::field_reassign_with_default, reason = "each test mutates public fields of a default value on its own")]
 use acadrust::CadDocument;
 
 #[test]
@@ -137,7 +137,7 @@ fn every_common_raw_carrier_refuses_without_discard() {
                 })
             }
             3 => c.has_ds_data = true,
-            _ => unreachable!(),
+            _ => panic!("no case {case}"),
         }
         assert_public_coverage_refusal(d);
     }
@@ -154,13 +154,13 @@ fn layout_style_and_order_raw_replays_refuse_even_when_empty() {
                 let mut v = Layout::new("raw");
                 v.handle = h;
                 v.raw_plot_settings_codes = Some(vec![]);
-                ObjectType::Layout(v)
+                ObjectType::Layout(Box::new(v))
             }
             1 => {
                 let mut v = TableStyle::default();
                 v.handle = h;
                 v.raw_dxf_codes = Some(vec![]);
-                ObjectType::TableStyle(v)
+                ObjectType::TableStyle(Box::new(v))
             }
             2 => {
                 let mut v = SortEntitiesTable::new();
@@ -168,7 +168,7 @@ fn layout_style_and_order_raw_replays_refuse_even_when_empty() {
                 v.raw_dxf_codes = Some(vec![]);
                 ObjectType::SortEntitiesTable(v)
             }
-            _ => unreachable!(),
+            _ => panic!("no case {case}"),
         };
         d.objects.insert(h, o);
         assert_public_coverage_refusal(d);
@@ -210,7 +210,7 @@ fn all_declared_text_field_carriers_refuse() {
     style.handle = h;
     style.default_text = "%<field>".into();
     d.objects
-        .insert(h, acadrust::objects::ObjectType::MultiLeaderStyle(style));
+        .insert(h, acadrust::objects::ObjectType::MultiLeaderStyle(Box::new(style)));
     assert_public_coverage_refusal(d);
 }
 

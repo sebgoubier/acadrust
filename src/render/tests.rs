@@ -36,12 +36,11 @@ fn add_dashed(doc: &mut CadDocument) {
     doc.line_types.add(linetype).unwrap();
 }
 
-fn add_block_line(doc: &mut CadDocument, name: &str, line: Line) -> Handle {
+fn add_block_line(doc: &mut CadDocument, name: &str, mut line: Line) -> Handle {
     let mut record = BlockRecord::new(name);
     let handle = doc.allocate_handle();
     record.set_handle(handle);
     doc.block_records.add(record).unwrap();
-    let mut line = line;
     line.common.owner_handle = handle;
     doc.add_entity(EntityType::Line(line)).unwrap();
     handle
@@ -982,7 +981,7 @@ fn circle_and_arc_sample_their_endpoints() {
         Vector3::new(20.0, 0.0, 0.0),
         5.0,
         0.0,
-        std::f64::consts::FRAC_PI_2,
+        FRAC_PI_2,
     )))
     .unwrap();
     let scene = compile(&doc, &CompileOptions::default());
@@ -1186,6 +1185,34 @@ fn linear_gradient_runs_from_red_to_blue() {
 }
 
 #[test]
+fn open_chains_in_one_hatch_path_are_closed_each_on_itself() {
+    // Two squares written as one "not closed" path, three sides each.
+    let mut path = BoundaryPath::with_flags(crate::entities::BoundaryPathFlags::NOT_CLOSED);
+    for x in [0.0, 30.0] {
+        let corners = [(x, 0.0), (x + 10.0, 0.0), (x + 10.0, 10.0), (x, 10.0)];
+        for side in corners.windows(2) {
+            path.add_edge(BoundaryEdge::Line(crate::entities::LineEdge {
+                start: Vector2::new(side[0].0, side[0].1),
+                end: Vector2::new(side[1].0, side[1].1),
+            }));
+        }
+    }
+    let mut hatch = Hatch::solid();
+    hatch.paths.push(path);
+    let mut doc = doc();
+    doc.add_entity(EntityType::Hatch(Box::new(hatch))).unwrap();
+
+    let scene = compile(&doc, &CompileOptions::default());
+    let area: f64 = scene
+        .fills
+        .iter()
+        .flat_map(|fill| fill.triangles.chunks_exact(3))
+        .map(|t| ((t[1].x - t[0].x) * (t[2].y - t[0].y) - (t[2].x - t[0].x) * (t[1].y - t[0].y)).abs() / 2.0)
+        .sum();
+    assert!((area - 200.0).abs() < 1e-6, "filled {area}, the two squares are 200");
+}
+
+#[test]
 fn sortents_draws_the_lower_handle_first() {
     let mut doc = doc();
     let mut first = Line::from_coords(0.0, 0.0, 0.0, 1.0, 0.0, 0.0);
@@ -1319,7 +1346,7 @@ fn text_style_defaults_are_applied_to_strokes() {
     let slanted_bounds = bounds(slanted_handle);
     assert!((slanted_bounds.1 - 54.0).abs() < 1e-6);
 
-    let _ = std::fs::remove_dir_all(dir);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -1356,7 +1383,7 @@ fn formatted_mtext_uses_font_advances_between_color_runs() {
     assert!((starts[1] - 8.0).abs() < 1e-6, "starts={starts:?}");
     assert!((starts[2] - 16.0).abs() < 1e-6, "starts={starts:?}");
 
-    let _ = std::fs::remove_dir_all(dir);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -1368,7 +1395,7 @@ fn standalone_attdef_draws_the_tag_instead_of_default_value() {
     // (ATTDEF) would produce only three because D, E and F are absent.
     std::fs::write(
         dir.join("mini.shp"),
-        "*0,4,TEST\n6,2,0,0\n*65,8,A\n1,8,(0,6),0\n*84,8,T\n1,8,(0,6),0\n*71,14,G\n1,8,(0,6),2,1,8,(4,0),0\n",
+        "*0,4,TEST\n6,2,0,0\n*65,8,A\n1,8,(0,6),0\n*84,8,T\n1,8,(0,6),0\n*71,17,G\n1,8,(0,6),2,8,(1,0),1,8,(4,0),0\n",
     )
     .unwrap();
     let mut doc = doc();
@@ -1383,7 +1410,7 @@ fn standalone_attdef_draws_the_tag_instead_of_default_value() {
     assert!(scene.fallbacks.is_empty());
     assert!(scene.skipped.is_empty(), "{:?}", scene.skipped);
     assert_eq!(scene.strokes.len(), 4);
-    let _ = std::fs::remove_dir_all(dir);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -1426,6 +1453,242 @@ fn missing_shape_file_is_reported_and_not_replaced() {
         .skipped
         .iter()
         .any(|entry| entry.reason.contains("font")));
+}
+
+/// Height of the labels the `%%` control-code tests draw.
+const CODE_TEXT_HEIGHT: f64 = 10.0;
+
+/// Point lists of every stroke `entity` draws, alone in a document whose
+/// Standard style falls back to the built-in stroke font.
+fn label_strokes(entity: EntityType) -> Vec<Vec<Vector3>> {
+    let mut doc = doc();
+    doc.add_entity(entity).unwrap();
+    let scene = compile(&doc, &CompileOptions::default());
+    scene
+        .strokes
+        .iter()
+        .map(|stroke| stroke.points.clone())
+        .collect()
+}
+
+fn text_strokes(value: &str) -> Vec<Vec<Vector3>> {
+    label_strokes(EntityType::Text(
+        Text::with_value(value, Vector3::ZERO).with_height(CODE_TEXT_HEIGHT),
+    ))
+}
+
+fn same_stroke(a: &[Vector3], b: &[Vector3]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(p, q)| (*p - *q).length() < 1e-9)
+}
+
+fn assert_same_strokes(value: &str, drawn: &[Vec<Vector3>], expected: &[Vec<Vector3>]) {
+    assert!(
+        drawn.len() == expected.len() && drawn.iter().zip(expected).all(|(a, b)| same_stroke(a, b)),
+        "{value:?} drew {} strokes, not the {} expected or not where expected",
+        drawn.len(),
+        expected.len()
+    );
+}
+
+/// Stroke-font advance of `text` at [`CODE_TEXT_HEIGHT`], in drawing units.
+fn stroke_advance(text: &str) -> f64 {
+    let font = super::stroke_font::font();
+    let unit = CODE_TEXT_HEIGHT / font.above();
+    text.chars()
+        .map(|ch| font.glyph_for_char(ch).1 * unit)
+        .sum()
+}
+
+/// An underline sits 0.2 text heights below the baseline.
+const UNDERLINE_BAND: (f64, f64) = (-0.2 - 1e-9, -0.2 + 1e-9);
+/// An overline sits 0.2 text heights above the cap height.
+const OVERLINE_BAND: (f64, f64) = (1.2 - 1e-9, 1.2 + 1e-9);
+
+/// Asserts the TEXT `value` draws exactly the glyphs of `plain` plus one
+/// horizontal line spanning the advance of `span`, which starts after
+/// `before`, at a height inside `band` (fractions of the text height).
+fn assert_decorated(value: &str, plain: &str, before: &str, span: &str, band: (f64, f64)) {
+    let mut rest = text_strokes(value);
+    for stroke in text_strokes(plain) {
+        let index = rest
+            .iter()
+            .position(|drawn| same_stroke(drawn, &stroke))
+            .unwrap_or_else(|| panic!("{value:?} does not draw the glyphs of {plain:?}"));
+        rest.remove(index);
+    }
+    assert_eq!(
+        rest.len(),
+        1,
+        "{value:?} drew {} strokes besides its glyphs",
+        rest.len()
+    );
+    let start = stroke_advance(before);
+    assert_line(value, &rest[0], start, start + stroke_advance(span), band);
+}
+
+/// Asserts `line` is horizontal, runs from `start` to `end` and sits at a
+/// height inside `band` (fractions of the text height).
+fn assert_line(value: &str, line: &[Vector3], start: f64, end: f64, band: (f64, f64)) {
+    let y = line[0].y;
+    assert!(
+        line.iter().all(|point| (point.y - y).abs() < 1e-9),
+        "{value:?}: the decoration is not horizontal: {line:?}"
+    );
+    assert!(
+        y > band.0 * CODE_TEXT_HEIGHT && y < band.1 * CODE_TEXT_HEIGHT,
+        "{value:?}: the decoration sits at y={y}"
+    );
+    let min_x = line
+        .iter()
+        .map(|point| point.x)
+        .fold(f64::INFINITY, f64::min);
+    let max_x = line
+        .iter()
+        .map(|point| point.x)
+        .fold(f64::NEG_INFINITY, f64::max);
+    assert!(
+        (min_x - start).abs() < 1e-6 && (max_x - end).abs() < 1e-6,
+        "{value:?}: the decoration runs {min_x}..{max_x}, not {start}..{end}"
+    );
+}
+
+#[test]
+fn text_percent_codes_draw_their_symbols() {
+    for (coded, decoded) in [
+        ("%%c25", "Ø25"),
+        ("45%%d", "45°"),
+        ("10%%p0.1", "10±0.1"),
+        ("%%176", "°"),
+    ] {
+        assert_same_strokes(coded, &text_strokes(coded), &text_strokes(decoded));
+    }
+}
+
+#[test]
+fn text_triple_percent_draws_one_percent_sign() {
+    assert_same_strokes("50%%%", &text_strokes("50%%%"), &text_strokes("50%"));
+}
+
+#[test]
+fn text_double_percent_pair_still_draws_one_percent_sign() {
+    assert_same_strokes("50%%%%", &text_strokes("50%%%%"), &text_strokes("50%"));
+}
+
+#[test]
+fn text_without_codes_reaches_the_glyphs_unchanged() {
+    // A lone `%` and a backslash are literal in a TEXT: only `%%` codes apply.
+    let value = r"50% C:\Plans";
+    let expected = super::text_draw::place_label(
+        &super::stroke_font::font(),
+        &super::text_draw::GlyphLabel {
+            text: value,
+            shape_number: None,
+            insertion: Vector3::ZERO,
+            alignment: Vector3::ZERO,
+            use_alignment: false,
+            height: CODE_TEXT_HEIGHT,
+            rotation: 0.0,
+            width_factor: 1.0,
+            oblique: 0.0,
+            horizontal: 0,
+            vertical: 0,
+            normal: Vector3::UNIT_Z,
+            backward: false,
+            upside_down: false,
+            lines: &[],
+        },
+    );
+    assert_same_strokes(value, &text_strokes(value), &expected);
+}
+
+#[test]
+fn text_underline_code_draws_a_line_under_the_span() {
+    assert_decorated("%%uAB%%u", "AB", "", "AB", UNDERLINE_BAND);
+}
+
+#[test]
+fn text_overline_code_draws_a_line_over_the_span() {
+    assert_decorated("%%oAB%%o", "AB", "", "AB", OVERLINE_BAND);
+}
+
+#[test]
+fn text_underline_left_open_runs_to_the_end() {
+    assert_decorated("%%uAB", "AB", "", "AB", UNDERLINE_BAND);
+}
+
+#[test]
+fn text_underline_covers_only_the_toggled_span() {
+    assert_decorated("A%%uB%%uC", "ABC", "A", "B", UNDERLINE_BAND);
+}
+
+fn attrib_strokes(value: &str) -> Vec<Vec<Vector3>> {
+    let mut doc = doc();
+    let mut record = BlockRecord::new("TAGGED");
+    record.set_handle(doc.allocate_handle());
+    doc.block_records.add(record).unwrap();
+    let mut attribute = crate::entities::AttributeEntity::new("TAG".to_string(), value.to_string());
+    attribute.height = CODE_TEXT_HEIGHT;
+    let mut insert = Insert::new("TAGGED", Vector3::ZERO);
+    insert.attributes.push(attribute);
+    doc.add_entity(EntityType::Insert(insert)).unwrap();
+    let scene = compile(&doc, &CompileOptions::default());
+    scene
+        .strokes
+        .iter()
+        .map(|stroke| stroke.points.clone())
+        .collect()
+}
+
+#[test]
+fn attribute_value_decodes_percent_codes() {
+    let expected = attrib_strokes("Ø25");
+    assert!(!expected.is_empty(), "the attribute draws");
+    assert_same_strokes("%%c25", &attrib_strokes("%%c25"), &expected);
+}
+
+#[test]
+fn truetype_text_run_carries_the_decoded_string() {
+    let mut doc = doc();
+    let options = ttf_standard(&mut doc, super::LinetypeMode::Cut);
+    doc.add_entity(EntityType::Text(
+        Text::with_value("%%c25", Vector3::ZERO).with_height(CODE_TEXT_HEIGHT),
+    ))
+    .unwrap();
+    let scene = compile(&doc, &options);
+    assert_eq!(scene.glyphs.len(), 1);
+    assert_eq!(scene.glyphs[0].text, "Ø25");
+}
+
+#[test]
+fn truetype_text_underline_is_a_stroke_under_the_span() {
+    // The glyphs stay a TrueType run; the underline is a scene stroke beside
+    // it, measured with the font's advances as the atlas places the glyphs.
+    let value = "%%uAB%%u";
+    let mut doc = doc();
+    let options = ttf_standard(&mut doc, super::LinetypeMode::Cut);
+    doc.add_entity(EntityType::Text(
+        Text::with_value(value, Vector3::ZERO).with_height(CODE_TEXT_HEIGHT),
+    ))
+    .unwrap();
+    let scene = compile(&doc, &options);
+    assert_eq!(
+        scene.strokes.len(),
+        1,
+        "{value:?} drew {} strokes besides its glyph run",
+        scene.strokes.len()
+    );
+    let font = fontdue::Font::from_bytes(
+        &include_bytes!("../../tests/data/acadrust-test.ttf")[..],
+        fontdue::FontSettings::default(),
+    )
+    .unwrap();
+    let end: f64 = "AB"
+        .chars()
+        .map(|ch| font.metrics(ch, 1.0).advance_width as f64 * CODE_TEXT_HEIGHT)
+        .sum();
+    assert_line(value, &scene.strokes[0].points, 0.0, end, UNDERLINE_BAND);
+    assert_eq!(scene.glyphs.len(), 1);
+    assert_eq!(scene.glyphs[0].text, "AB");
 }
 
 #[test]
@@ -1482,6 +1745,33 @@ fn dimension_draws_its_cached_autocad_block() {
 }
 
 #[test]
+fn dimension_block_is_placed_at_its_insertion_point() {
+    let mut doc = doc();
+    let mut record = BlockRecord::new("*D2");
+    let block_handle = doc.allocate_handle();
+    record.set_handle(block_handle);
+    doc.block_records.add(record).unwrap();
+    let mut line = Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0);
+    line.common.owner_handle = block_handle;
+    doc.add_entity(EntityType::Line(line)).unwrap();
+
+    let mut dimension =
+        crate::entities::DimensionLinear::horizontal(Vector3::ZERO, Vector3::new(10.0, 0.0, 0.0));
+    dimension.base.block_name = "*D2".to_string();
+    dimension.base.insertion_point = Vector3::new(40.0, 7.0, 0.0);
+    doc.add_entity(EntityType::Dimension(Box::new(
+        crate::entities::Dimension::Linear(dimension),
+    )))
+    .unwrap();
+
+    let scene = compile(&doc, &CompileOptions::default());
+    let points: Vec<_> = scene.strokes.iter().flat_map(|stroke| &stroke.points).collect();
+    assert!(points.iter().any(|p| (p.x - 40.0).abs() < 1e-9 && (p.y - 7.0).abs() < 1e-9));
+    assert!(points.iter().any(|p| (p.x - 50.0).abs() < 1e-9 && (p.y - 7.0).abs() < 1e-9));
+    assert!(!points.iter().any(|p| p.x.abs() < 1e-9 && p.y.abs() < 1e-9));
+}
+
+#[test]
 fn complex_linetype_places_text_on_the_gap() {
     let dir = std::env::temp_dir().join("acadrust-render-complex");
     std::fs::create_dir_all(&dir).unwrap();
@@ -1517,6 +1807,109 @@ fn complex_linetype_places_text_on_the_gap() {
         .any(|point| point.y > 1.0));
 }
 
+/// A linetype's text offsets give the lower left corner of its text, as in the
+/// linetype file format: with no offset the letter stands on the line.
+#[test]
+fn linetype_text_stands_on_the_point_its_offsets_give() {
+    let dir = std::env::temp_dir().join("acadrust-render-linetype-text");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("mini.shp"),
+        "*0,4,TEST\n6,2,0,0\n*65,12,A\n1,8,(4,6),8,(4,-6),2,8,(2,0),0\n",
+    )
+    .unwrap();
+    let extents = |upright: bool| {
+        let mut doc = doc();
+        doc.text_styles.get_mut("Standard").unwrap().font_file = "mini".to_string();
+        let mut linetype = LineType::new("GAS");
+        let mut gap = LineTypeElement::space(12.0);
+        gap.complex = Some(crate::tables::LineTypeComplexData {
+            content: crate::tables::LineTypeComplexContent::Text {
+                text: "A".to_string(),
+            },
+            scale: 6.0,
+            upright,
+            ..crate::tables::LineTypeComplexData::default()
+        });
+        linetype.elements = vec![LineTypeElement::dash(4.0), gap];
+        linetype.pattern_length = 16.0;
+        doc.line_types.add(linetype).unwrap();
+        let mut line = Line::from_coords(0.0, 0.0, 0.0, 16.0, 0.0, 0.0);
+        line.common.linetype = "GAS".to_string();
+        doc.add_entity(EntityType::Line(line)).unwrap();
+        let mut options = CompileOptions::default();
+        options.font_dirs.push(dir.clone());
+        let scene = compile(&doc, &options);
+        // The letter's strokes: those that leave the line.
+        let text: Vec<_> = scene
+            .strokes
+            .iter()
+            .filter(|stroke| stroke.points.iter().any(|point| point.y.abs() > 0.5))
+            .flat_map(|stroke| &stroke.points)
+            .copied()
+            .collect();
+        let low = |f: fn(&Vector3) -> f64| text.iter().map(f).fold(f64::MAX, f64::min);
+        let high = |f: fn(&Vector3) -> f64| text.iter().map(f).fold(f64::MIN, f64::max);
+        [low(|p| p.x), low(|p| p.y), high(|p| p.x), high(|p| p.y)]
+    };
+    let [_, bottom, _, top] = extents(false);
+    assert!(bottom.abs() < 1e-6, "{bottom} {top}");
+    assert!(top > 1.0, "{bottom} {top}");
+}
+
+/// Text turned to stay upright keeps the place it had, as BricsCAD plots it:
+/// it turns about its own middle, not about its lower left corner.
+#[test]
+fn upright_linetype_text_stays_where_it_lay() {
+    let dir = std::env::temp_dir().join("acadrust-render-upright");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("mini.shp"),
+        "*0,4,TEST\n6,2,0,0\n*65,12,A\n1,8,(4,6),8,(4,-6),2,8,(2,0),0\n",
+    )
+    .unwrap();
+    let extents = |upright: bool| {
+        let mut doc = doc();
+        doc.text_styles.get_mut("Standard").unwrap().font_file = "mini".to_string();
+        let mut linetype = LineType::new("GAS");
+        let mut gap = LineTypeElement::space(12.0);
+        gap.complex = Some(crate::tables::LineTypeComplexData {
+            content: crate::tables::LineTypeComplexContent::Text {
+                text: "A".to_string(),
+            },
+            scale: 6.0,
+            upright,
+            ..crate::tables::LineTypeComplexData::default()
+        });
+        linetype.elements = vec![LineTypeElement::dash(4.0), gap];
+        linetype.pattern_length = 16.0;
+        doc.line_types.add(linetype).unwrap();
+        // Drawn leftwards, so upright text has to turn.
+        let mut line = Line::from_coords(16.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        line.common.linetype = "GAS".to_string();
+        doc.add_entity(EntityType::Line(line)).unwrap();
+        let mut options = CompileOptions::default();
+        options.font_dirs.push(dir.clone());
+        let scene = compile(&doc, &options);
+        // The letter's strokes: those that leave the line.
+        let text: Vec<_> = scene
+            .strokes
+            .iter()
+            .filter(|stroke| stroke.points.iter().any(|point| point.y.abs() > 0.5))
+            .flat_map(|stroke| &stroke.points)
+            .copied()
+            .collect();
+        let low = |f: fn(&Vector3) -> f64| text.iter().map(f).fold(f64::MAX, f64::min);
+        let high = |f: fn(&Vector3) -> f64| text.iter().map(f).fold(f64::MIN, f64::max);
+        [low(|p| p.x), low(|p| p.y), high(|p| p.x), high(|p| p.y)]
+    };
+    let (turned, as_drawn) = (extents(true), extents(false));
+    assert!((turned[1] - as_drawn[1]).abs() < 1e-6, "{turned:?} {as_drawn:?}");
+    assert!((turned[3] - as_drawn[3]).abs() < 1e-6, "{turned:?} {as_drawn:?}");
+    // The glyph's advance runs two units past its ink, so x may differ by that.
+    assert!((turned[0] - as_drawn[0]).abs() <= 2.0 + 1e-6, "{turned:?} {as_drawn:?}");
+}
+
 #[test]
 fn insert_clip_cuts_a_line_to_the_rectangle() {
     let mut doc = doc();
@@ -1540,7 +1933,7 @@ fn insert_clip_cuts_a_line_to_the_rectangle() {
         .entries
         .push(("ACAD_FILTER".to_string(), spatial.handle));
     doc.objects
-        .insert(filter.handle, ObjectType::SpatialFilter(filter));
+        .insert(filter.handle, ObjectType::SpatialFilter(Box::new(filter)));
     doc.objects
         .insert(spatial.handle, ObjectType::Dictionary(spatial));
     let filters_handle = filters.handle;
@@ -1564,12 +1957,11 @@ fn insert_clip_cuts_a_line_to_the_rectangle() {
 
 /// An INSERT of a block holding `entity`, clipped (XCLIP) to the rectangle
 /// from `min` to `max`.
-fn clipped_insert(doc: &mut CadDocument, entity: EntityType, min: Vector2, max: Vector2) {
+fn clipped_insert(doc: &mut CadDocument, mut entity: EntityType, min: Vector2, max: Vector2) {
     let mut record = BlockRecord::new("CLIPPED");
     let block_handle = doc.allocate_handle();
     record.set_handle(block_handle);
     doc.block_records.add(record).unwrap();
-    let mut entity = entity;
     entity.common_mut().owner_handle = block_handle;
     doc.add_entity(entity).unwrap();
 
@@ -1585,7 +1977,7 @@ fn clipped_insert(doc: &mut CadDocument, entity: EntityType, min: Vector2, max: 
         .entries
         .push(("ACAD_FILTER".to_string(), spatial.handle));
     doc.objects
-        .insert(filter.handle, ObjectType::SpatialFilter(filter));
+        .insert(filter.handle, ObjectType::SpatialFilter(Box::new(filter)));
     doc.objects
         .insert(spatial.handle, ObjectType::Dictionary(spatial));
     let filters_handle = filters.handle;
@@ -1775,7 +2167,7 @@ fn viewport_twist_rotates_model_geometry_counterclockwise() {
     )))
     .unwrap();
     let mut viewport = model_window(Vector3::new(10.0, 20.0, 0.0), 40.0, 40.0, 20.0);
-    viewport.twist_angle = std::f64::consts::FRAC_PI_2;
+    viewport.twist_angle = FRAC_PI_2;
     doc.add_entity_to_layout(EntityType::Viewport(Box::new(viewport)), "Layout1")
         .unwrap();
     let scene = compile(&doc, &layout("Layout1"));
@@ -3398,7 +3790,7 @@ fn closer_face_wins_the_depth_test() {
 
 #[test]
 fn arc_text_characters_follow_the_circle() {
-    let anchors = super::compile::arc_anchors(
+    let anchors = compile::arc_anchors(
         Vector3::ZERO,
         10.0,
         0.0,
@@ -3456,7 +3848,7 @@ fn a_bmp_image_keeps_its_pixel_and_its_frame() {
         .iter()
         .any(|entry| entry.reason.contains("was not found")));
     assert!(!missing_scene.strokes.is_empty());
-    let _ = std::fs::remove_dir_all(dir);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -3483,7 +3875,7 @@ trailer << /Root 1 0 R >>\n",
     let handle = definition.handle;
     doc.objects.insert(
         handle,
-        crate::objects::ObjectType::UnderlayDefinition(definition),
+        ObjectType::UnderlayDefinition(definition),
     );
     let mut underlay = crate::entities::Underlay::pdf();
     underlay.definition_handle = handle;
@@ -3500,16 +3892,16 @@ trailer << /Root 1 0 R >>\n",
         .expect("pdf line");
     assert!((line.points[0].x - 15.0).abs() < 1e-4 && (line.points[0].y - 16.0).abs() < 1e-4);
     assert!((line.points[1].x - 45.0).abs() < 1e-4 && (line.points[1].y - 16.0).abs() < 1e-4);
-    let _ = std::fs::remove_dir_all(dir);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn geo_marker_draws_its_circle() {
     let mut doc = doc();
     doc.add_entity(EntityType::Extended(Box::new(
-        crate::entities::ExtendedEntity {
-            common: crate::entities::EntityCommon::default(),
-            data: crate::entities::ExtendedEntityData::GeoPositionMarker(
+        ExtendedEntity {
+            common: EntityCommon::default(),
+            data: ExtendedEntityData::GeoPositionMarker(
                 crate::entities::GeoPositionMarkerData {
                     class_version: 0,
                     position: Vector3::new(3.0, 4.0, 0.0),
@@ -3546,7 +3938,7 @@ fn dwf_line_is_placed_at_the_underlay_insertion() {
     let handle = definition.handle;
     doc.objects.insert(
         handle,
-        crate::objects::ObjectType::UnderlayDefinition(definition),
+        ObjectType::UnderlayDefinition(definition),
     );
     let mut underlay = crate::entities::Underlay::dwf();
     underlay.definition_handle = handle;
@@ -3563,16 +3955,16 @@ fn dwf_line_is_placed_at_the_underlay_insertion() {
         .expect("dwf line");
     assert!((line.points[0].x - 11.0).abs() < 1e-6 && (line.points[0].y - 22.0).abs() < 1e-6);
     assert!((line.points[1].x - 14.0).abs() < 1e-6 && (line.points[1].y - 22.0).abs() < 1e-6);
-    let _ = std::fs::remove_dir_all(dir);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn point_cloud_draws_its_stored_extents() {
     let mut doc = doc();
     doc.add_entity(EntityType::Extended(Box::new(
-        crate::entities::ExtendedEntity {
-            common: crate::entities::EntityCommon::default(),
-            data: crate::entities::ExtendedEntityData::PointCloud(
+        ExtendedEntity {
+            common: EntityCommon::default(),
+            data: ExtendedEntityData::PointCloud(
                 crate::entities::PointCloudData {
                     class_version: 0,
                     origin: Vector3::ZERO,
@@ -3625,11 +4017,11 @@ fn coordination_model_draws_the_definition_box() {
     definition.handle = doc.allocate_handle();
     let handle = definition.handle;
     doc.objects
-        .insert(handle, crate::objects::ObjectType::ClassObject(definition));
+        .insert(handle, ObjectType::ClassObject(definition));
     doc.add_entity(EntityType::Extended(Box::new(
-        crate::entities::ExtendedEntity {
-            common: crate::entities::EntityCommon::default(),
-            data: crate::entities::ExtendedEntityData::CoordinationModel(
+        ExtendedEntity {
+            common: EntityCommon::default(),
+            data: ExtendedEntityData::CoordinationModel(
                 crate::entities::CoordinationModelData {
                     flags: 0,
                     definition_handle: handle,
@@ -3655,9 +4047,9 @@ fn coordination_model_draws_the_definition_box() {
 fn arch_profile_and_proxy_polyline_are_dedicated() {
     let mut doc = doc();
     doc.add_entity(EntityType::Extended(Box::new(
-        crate::entities::ExtendedEntity {
-            common: crate::entities::EntityCommon::default(),
-            data: crate::entities::ExtendedEntityData::Arch(crate::classes::arch::ArchEntityData {
+        ExtendedEntity {
+            common: EntityCommon::default(),
+            data: ExtendedEntityData::Arch(crate::classes::arch::ArchEntityData {
                 dxf_name: "AEC_WALL".to_string(),
                 cpp_class_name: String::new(),
                 kind: crate::classes::arch::ArchKind::Wall,
@@ -3760,7 +4152,7 @@ fn table_strokes_y(flow: crate::objects::TableFlowDirection) -> (f64, f64) {
     style.flow_direction = flow;
     let style_handle = style.handle;
     doc.objects
-        .insert(style_handle, ObjectType::TableStyle(style));
+        .insert(style_handle, ObjectType::TableStyle(Box::new(style)));
     let mut table = Table::new(Vector3::new(0.0, 100.0, 0.0), 2, 2);
     table.set_uniform_row_height(5.0);
     table.set_uniform_column_width(10.0);
@@ -3794,6 +4186,573 @@ fn a_table_whose_style_flows_up_draws_its_rows_up() {
         (lo - 100.0).abs() < 1e-9 && (hi - 110.0).abs() < 1e-9,
         "{lo}..{hi}"
     );
+}
+
+/// Every entity of `scene`'s primitives, as `(source handle, order)` over all
+/// four lists.
+fn orders_by_source(scene: &super::Scene) -> Vec<(Handle, u32)> {
+    let mut all: Vec<(Handle, u32)> = Vec::new();
+    all.extend(scene.strokes.iter().map(|p| (p.source.handle, p.order)));
+    all.extend(scene.fills.iter().map(|p| (p.source.handle, p.order)));
+    all.extend(scene.glyphs.iter().map(|p| (p.source.handle, p.order)));
+    all.extend(scene.pictures.iter().map(|p| (p.source.handle, p.order)));
+    all
+}
+
+#[test]
+fn order_follows_entity_emission_across_primitive_kinds() {
+    let mut doc = doc();
+    let first = doc
+        .add_entity(EntityType::Line(Line::from_coords(
+            0.0, 0.0, 0.0, 4.0, 0.0, 0.0,
+        )))
+        .unwrap();
+    let mask = doc
+        .add_entity(EntityType::Wipeout(crate::entities::Wipeout::rectangular(
+            Vector3::new(1.0, -1.0, 0.0),
+            2.0,
+            2.0,
+        )))
+        .unwrap();
+    let second = doc
+        .add_entity(EntityType::Line(Line::from_coords(
+            0.0, 1.0, 0.0, 4.0, 1.0, 0.0,
+        )))
+        .unwrap();
+    let text = doc
+        .add_entity(EntityType::Text(
+            Text::with_value("A", Vector3::ZERO).with_height(2.0),
+        ))
+        .unwrap();
+    let scene = compile(&doc, &CompileOptions::default());
+    let orders = orders_by_source(&scene);
+    let order_of = |handle: Handle| {
+        let found: Vec<u32> = orders
+            .iter()
+            .filter(|(source, _)| *source == handle)
+            .map(|(_, order)| *order)
+            .collect();
+        assert!(!found.is_empty(), "no primitive for {handle:?}");
+        assert!(
+            found.iter().all(|order| *order == found[0]),
+            "one entity, several ranks: {found:?}"
+        );
+        found[0]
+    };
+    assert!(!scene.fills.is_empty(), "the wipeout draws a fill");
+    let ranks = [first, mask, second, text].map(order_of);
+    assert!(
+        ranks.windows(2).all(|pair| pair[0] < pair[1]),
+        "ranks must grow in emission order: {ranks:?}"
+    );
+}
+
+#[test]
+fn every_primitive_of_a_mixed_drawing_has_a_rank() {
+    let mut doc = doc();
+    doc.add_entity(EntityType::Line(Line::from_coords(
+        0.0, 0.0, 0.0, 4.0, 0.0, 0.0,
+    )))
+    .unwrap();
+    add_dashed(&mut doc);
+    let mut dashed = Circle::from_coords(0.0, 0.0, 0.0, 3.0);
+    dashed.common.linetype = "DASHED".to_string();
+    doc.add_entity(EntityType::Circle(dashed)).unwrap();
+    doc.add_entity(EntityType::Wipeout(crate::entities::Wipeout::rectangular(
+        Vector3::ZERO,
+        2.0,
+        2.0,
+    )))
+    .unwrap();
+    doc.add_entity(EntityType::Text(
+        Text::with_value("A", Vector3::ZERO).with_height(2.0),
+    ))
+    .unwrap();
+    let mut wide = LwPolyline::new();
+    wide.vertices = vec![
+        LwVertex::new(Vector2::new(0.0, 5.0)),
+        LwVertex::new(Vector2::new(4.0, 5.0)),
+    ];
+    wide.constant_width = 0.5;
+    doc.add_entity(EntityType::LwPolyline(wide)).unwrap();
+    doc.add_entity(EntityType::Point(Point::new())).unwrap();
+    let scene = compile(&doc, &CompileOptions::default());
+    assert!(scene.strokes.len() > 3 && !scene.fills.is_empty());
+    assert!(
+        orders_by_source(&scene).iter().all(|(_, order)| *order > 0),
+        "a primitive was left without a rank"
+    );
+    // A sheet with a model viewport goes through the clip and the viewport frame.
+    doc.add_entity_to_layout(
+        EntityType::Viewport(Box::new(model_window(Vector3::ZERO, 4.0, 4.0, 4.0))),
+        "Layout1",
+    )
+    .unwrap();
+    let sheet = compile(&doc, &layout("Layout1"));
+    assert!(!sheet.strokes.is_empty());
+    assert!(
+        orders_by_source(&sheet).iter().all(|(_, order)| *order > 0),
+        "a sheet primitive was left without a rank"
+    );
+}
+
+#[test]
+fn insert_children_get_their_own_order() {
+    let mut doc = doc();
+    let mut record = BlockRecord::new("PAIR");
+    let block = doc.allocate_handle();
+    record.set_handle(block);
+    doc.block_records.add(record).unwrap();
+    let mut a = Line::from_coords(0.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+    a.common.owner_handle = block;
+    let a = doc.add_entity(EntityType::Line(a)).unwrap();
+    let mut b = Line::from_coords(0.0, 1.0, 0.0, 1.0, 1.0, 0.0);
+    b.common.owner_handle = block;
+    let b = doc.add_entity(EntityType::Line(b)).unwrap();
+    doc.add_entity(EntityType::Insert(Insert::new("PAIR", Vector3::ZERO)))
+        .unwrap();
+    let scene = compile(&doc, &CompileOptions::default());
+    let rank = |handle: Handle| {
+        scene
+            .strokes
+            .iter()
+            .find(|stroke| stroke.source.handle == handle)
+            .expect("child stroke")
+            .order
+    };
+    let (first, second) = (rank(a), rank(b));
+    assert!(first > 0);
+    assert_eq!(second, first + 1, "children take consecutive ranks");
+}
+
+#[test]
+fn viewport_clip_keeps_order() {
+    let mut doc = doc();
+    let circle = doc
+        .add_entity(EntityType::Circle(Circle::from_coords(0.0, 0.0, 0.0, 2.5)))
+        .unwrap();
+    let window = doc
+        .add_entity_to_layout(
+        EntityType::Viewport(Box::new(model_window(Vector3::ZERO, 4.0, 4.0, 4.0))),
+            "Layout1",
+        )
+        .unwrap();
+    let scene = compile(&doc, &layout("Layout1"));
+    let pieces: Vec<u32> = scene
+        .strokes
+        .iter()
+        .filter(|stroke| stroke.source.handle == circle)
+        .map(|stroke| stroke.order)
+        .collect();
+    assert!(pieces.len() > 1, "the window cuts the circle in pieces");
+    assert!(pieces[0] > 0);
+    // The rank is the circle's own, and the border, drawn last, ranks after it.
+    let border = scene
+        .strokes
+        .iter()
+        .filter(|stroke| stroke.source.handle == window)
+        .map(|stroke| stroke.order)
+        .collect::<Vec<_>>();
+    assert!(!border.is_empty(), "the viewport border is drawn");
+    assert!(
+        border.iter().all(|rank| pieces.iter().all(|piece| rank > piece)),
+        "border {border:?} must rank after content {pieces:?}"
+    );
+    assert!(
+        pieces.iter().all(|order| *order == pieces[0]),
+        "pieces of one stroke keep its rank: {pieces:?}"
+    );
+}
+
+fn single_rank(scene: &super::Scene, handle: Handle) -> usize {
+    let mut ranks: Vec<u32> = orders_by_source(scene)
+        .into_iter()
+        .filter(|(source, _)| *source == handle)
+        .map(|(_, order)| order)
+        .collect();
+    assert!(ranks.len() > 1, "expected several primitives, got {ranks:?}");
+    ranks.sort_unstable();
+    ranks.dedup();
+    ranks.len()
+}
+
+#[test]
+fn a_multiline_mtext_has_one_rank() {
+    let mut doc = doc();
+    let text = MText::with_value(r"first\Psecond", Vector3::ZERO).with_height(2.0);
+    let handle = doc.add_entity(EntityType::MText(Box::new(text))).unwrap();
+    let scene = compile(&doc, &CompileOptions::default());
+    assert_eq!(single_rank(&scene, handle), 1);
+}
+
+#[test]
+fn a_multileader_with_text_has_one_rank() {
+    let mut doc = doc();
+    let leader = crate::entities::MultiLeader::with_text(
+        "note",
+        Vector3::new(10.0, 5.0, 0.0),
+        vec![Vector3::ZERO, Vector3::new(8.0, 4.0, 0.0)],
+    );
+    let handle = doc
+        .add_entity(EntityType::MultiLeader(Box::new(leader)))
+        .unwrap();
+    let scene = compile(&doc, &CompileOptions::default());
+    assert_eq!(single_rank(&scene, handle), 1);
+}
+
+fn without_curve_samples() -> CompileOptions {
+    CompileOptions {
+        curve_samples: false,
+        ..CompileOptions::default()
+    }
+}
+
+/// A stroke compiled without chord samples carries the start of each curve
+/// and the end of the last one.
+fn assert_curve_ends_only(stroke: &super::Stroke) {
+    assert!(!stroke.curves.is_empty());
+    assert_eq!(stroke.points.len(), stroke.curves.len() + 1, "{stroke:?}");
+    for (point, curve) in stroke.points.iter().zip(&stroke.curves) {
+        let start = super::curves::sample_curve(curve, 1)[0];
+        assert!((*point - start).length() < 1e-9, "{point:?} vs {start:?}");
+    }
+    let last = *super::curves::sample_curve(stroke.curves.last().unwrap(), 1)
+        .last()
+        .unwrap();
+    assert!((*stroke.points.last().unwrap() - last).length() < 1e-9);
+}
+
+#[test]
+fn without_curve_samples_a_circle_keeps_two_points() {
+    let mut doc = doc();
+    doc.add_entity(EntityType::Circle(Circle::from_coords(0.0, 0.0, 0.0, 5.0)))
+        .unwrap();
+    let scene = compile(&doc, &without_curve_samples());
+    assert_eq!(scene.strokes.len(), 1);
+    assert_eq!(scene.strokes[0].curves.len(), 1);
+    assert_eq!(scene.strokes[0].points.len(), 2);
+    assert_curve_ends_only(&scene.strokes[0]);
+}
+
+#[test]
+fn without_curve_samples_a_polyline_keeps_its_vertices() {
+    let mut doc = doc();
+    let mut poly = LwPolyline::new();
+    poly.vertices = vec![
+        LwVertex::with_bulge(Vector2::new(0.0, 0.0), 1.0),
+        LwVertex::new(Vector2::new(10.0, 0.0)),
+        LwVertex::new(Vector2::new(10.0, 10.0)),
+    ];
+    doc.add_entity(EntityType::LwPolyline(poly)).unwrap();
+    let scene = compile(&doc, &without_curve_samples());
+    assert_eq!(scene.strokes.len(), 1);
+    let stroke = &scene.strokes[0];
+    let expected = [
+        Vector3::new(0.0, 0.0, 0.0),
+        Vector3::new(10.0, 0.0, 0.0),
+        Vector3::new(10.0, 10.0, 0.0),
+    ];
+    assert_eq!(stroke.points.len(), expected.len(), "{:?}", stroke.points);
+    for (point, vertex) in stroke.points.iter().zip(expected) {
+        assert!((*point - vertex).length() < 1e-9, "{point:?} vs {vertex:?}");
+    }
+    assert_curve_ends_only(stroke);
+}
+
+#[test]
+fn without_curve_samples_dashes_keep_their_ends() {
+    let mut doc = doc();
+    add_dashed(&mut doc);
+    let mut circle = Circle::from_coords(0.0, 0.0, 0.0, 5.0);
+    circle.common.linetype = "DASHED".to_string();
+    doc.add_entity(EntityType::Circle(circle)).unwrap();
+    let scene = compile(&doc, &without_curve_samples());
+    let dashes: Vec<_> = scene
+        .strokes
+        .iter()
+        .filter(|stroke| !stroke.curves.is_empty())
+        .collect();
+    assert!(dashes.len() > 2, "expected several dashes");
+    for dash in dashes {
+        assert_curve_ends_only(dash);
+    }
+    let vertices: usize = scene.strokes.iter().map(|stroke| stroke.points.len()).sum();
+    assert_eq!(scene.dash_vertices, vertices);
+}
+
+#[test]
+fn without_curve_samples_viewport_clip_pieces_keep_their_ends() {
+    let mut doc = doc();
+    doc.add_entity(EntityType::Circle(Circle::from_coords(0.0, 0.0, 0.0, 2.5)))
+        .unwrap();
+    doc.add_entity_to_layout(
+        EntityType::Viewport(Box::new(model_window(Vector3::ZERO, 4.0, 4.0, 4.0))),
+        "Layout1",
+    )
+    .unwrap();
+    let options = CompileOptions {
+        curve_samples: false,
+        ..layout("Layout1")
+    };
+    let scene = compile(&doc, &options);
+    let pieces: Vec<_> = scene
+        .strokes
+        .iter()
+        .filter(|stroke| !stroke.curves.is_empty())
+        .collect();
+    assert!(pieces.len() >= 4, "the window cuts the circle in four arcs");
+    for piece in pieces {
+        assert_curve_ends_only(piece);
+    }
+}
+
+#[test]
+fn curve_bounds_cover_the_whole_arc() {
+    let curve = Curve::Elliptic {
+        center: Vector3::ZERO,
+        u: Vector3::UNIT_X,
+        v: Vector3::UNIT_Y,
+        start: 10f64.to_radians(),
+        sweep: 160f64.to_radians(),
+    };
+    let (min, max) = super::curve_bounds(&curve);
+    assert!((max.y - 1.0).abs() < 1e-12, "{max:?}");
+    assert!((min.y - 10f64.to_radians().sin()).abs() < 1e-12, "{min:?}");
+    assert!((max.x - 10f64.to_radians().cos()).abs() < 1e-12, "{max:?}");
+    assert!((min.x + 10f64.to_radians().cos()).abs() < 1e-12, "{min:?}");
+    assert!(min.z.abs() < 1e-12 && max.z.abs() < 1e-12);
+
+    // A clockwise sweep through the bottom of the circle.
+    let curve = Curve::Elliptic {
+        center: Vector3::new(1.0, 2.0, 3.0),
+        u: Vector3::new(2.0, 0.0, 0.0),
+        v: Vector3::new(0.0, 2.0, 0.0),
+        start: 0.0,
+        sweep: -FRAC_PI_2 * 2.0,
+    };
+    let (min, max) = super::curve_bounds(&curve);
+    assert!((min.y - 0.0).abs() < 1e-12 && (max.y - 2.0).abs() < 1e-12);
+    assert!((min.x + 1.0).abs() < 1e-12 && (max.x - 3.0).abs() < 1e-12);
+    assert!((min.z - 3.0).abs() < 1e-12 && (max.z - 3.0).abs() < 1e-12);
+
+    let line = Curve::Line {
+        start: Vector3::new(4.0, -1.0, 0.0),
+        end: Vector3::new(-2.0, 5.0, 1.0),
+    };
+    let (min, max) = super::curve_bounds(&line);
+    assert_eq!(min, Vector3::new(-2.0, -1.0, 0.0));
+    assert_eq!(max, Vector3::new(4.0, 5.0, 1.0));
+}
+
+fn rational_cubic_point(points: [Vector3; 4], weights: [f64; 4], t: f64) -> Vector3 {
+    let s = 1.0 - t;
+    let basis = [s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t];
+    let mut sum = Vector3::ZERO;
+    let mut weight = 0.0;
+    for index in 0..4 {
+        sum = sum + points[index] * (basis[index] * weights[index]);
+        weight += basis[index] * weights[index];
+    }
+    sum * (1.0 / weight)
+}
+
+fn assert_cubic_inside_its_bounds(points: [Vector3; 4], weights: [f64; 4]) {
+    let curve = Curve::Cubic {
+        p0: points[0],
+        p1: points[1],
+        p2: points[2],
+        p3: points[3],
+        weights,
+    };
+    let (min, max) = super::curve_bounds(&curve);
+    for step in 0..1000 {
+        let point = rational_cubic_point(points, weights, step as f64 / 999.0);
+        if !(point.x.is_finite() && point.y.is_finite() && point.z.is_finite()) {
+            continue;
+        }
+        let slack = 1e-9 * (1.0 + point.length());
+        assert!(
+            point.x >= min.x - slack && point.y >= min.y - slack && point.z >= min.z - slack,
+            "{point:?} below {min:?}"
+        );
+        assert!(
+            point.x <= max.x + slack && point.y <= max.y + slack && point.z <= max.z + slack,
+            "{point:?} above {max:?}"
+        );
+    }
+}
+
+#[test]
+fn curve_bounds_contain_a_rational_cubic() {
+    let points = [
+        Vector3::new(0.0, 0.0, 0.0),
+        Vector3::new(1.0, 4.0, 2.0),
+        Vector3::new(5.0, -3.0, -1.0),
+        Vector3::new(6.0, 1.0, 0.5),
+    ];
+    assert_cubic_inside_its_bounds(points, [1.0, 3.0, 0.5, 1.0]);
+}
+
+#[test]
+fn curve_bounds_sample_a_cubic_with_a_non_positive_weight() {
+    let points = [
+        Vector3::new(0.0, 0.0, 0.0),
+        Vector3::new(1.0, 4.0, 2.0),
+        Vector3::new(5.0, -3.0, -1.0),
+        Vector3::new(6.0, 1.0, 0.5),
+    ];
+    let weights = [1.0, -0.2, 0.5, 1.0];
+    let (min, max) = super::curve_bounds(&Curve::Cubic {
+        p0: points[0],
+        p1: points[1],
+        p2: points[2],
+        p3: points[3],
+        weights,
+    });
+    // The box is that of 64 evaluated samples: the ends are in it, the
+    // control points need not be.
+    for t in [0.0, 1.0] {
+        let point = rational_cubic_point(points, weights, t);
+        assert!(point.x >= min.x - 1e-9 && point.x <= max.x + 1e-9);
+        assert!(point.y >= min.y - 1e-9 && point.y <= max.y + 1e-9);
+    }
+    assert!(min.x.is_finite() && max.x.is_finite());
+}
+
+#[test]
+fn scene_bounds_include_curve_extents() {
+    let mut doc = doc();
+    doc.add_entity(EntityType::Circle(Circle::from_coords(0.0, 0.0, 0.0, 5.0)))
+        .unwrap();
+    let scene = compile(&doc, &without_curve_samples());
+    let (min, max) = scene.bounds_min_max().expect("bounds");
+    assert!(
+        (min.x + 5.0).abs() < 1e-9 && (max.x - 5.0).abs() < 1e-9,
+        "{min:?} {max:?}"
+    );
+    assert!(
+        (min.y + 5.0).abs() < 1e-9 && (max.y - 5.0).abs() < 1e-9,
+        "{min:?} {max:?}"
+    );
+}
+
+#[test]
+fn curve_samples_default_is_unchanged() {
+    assert!(CompileOptions::default().curve_samples);
+    let mut doc = doc();
+    doc.add_entity(EntityType::Circle(Circle::from_coords(0.0, 0.0, 0.0, 5.0)))
+        .unwrap();
+    let scene = compile(&doc, &CompileOptions::default());
+    assert_eq!(scene.strokes.len(), 1);
+    // 10° steps over a full turn.
+    assert_eq!(scene.strokes[0].points.len(), 37);
+    assert_eq!(scene.strokes[0].curves.len(), 1);
+}
+
+fn points_box(scene: &super::Scene) -> (Vector3, Vector3) {
+    let mut min = Vector3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+    let mut max = Vector3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for point in scene.strokes.iter().flat_map(|stroke| &stroke.points) {
+        min = Vector3::new(min.x.min(point.x), min.y.min(point.y), min.z.min(point.z));
+        max = Vector3::new(max.x.max(point.x), max.y.max(point.y), max.z.max(point.z));
+    }
+    (min, max)
+}
+
+fn arc_and_spline() -> CadDocument {
+    let mut doc = doc();
+    doc.add_entity(EntityType::Arc(Arc::from_center_radius_angles(
+        Vector3::new(20.0, 0.0, 0.0),
+        5.0,
+        0.3,
+        2.0,
+    )))
+    .unwrap();
+    // The control points reach y = 4, the curve stays below.
+    doc.add_entity(EntityType::Spline(Spline::from_control_points(
+        3,
+        vec![
+            Vector3::new(0.0, 3.0, 0.0),
+            Vector3::new(1.0, 4.0, 0.0),
+            Vector3::new(2.0, 3.0, 0.0),
+            Vector3::new(3.0, 4.0, 0.0),
+        ],
+    )))
+    .unwrap();
+    doc
+}
+
+#[test]
+fn default_scene_bounds_are_the_bounds_of_the_points() {
+    let scene = compile(&arc_and_spline(), &CompileOptions::default());
+    assert!(scene.strokes.iter().all(|stroke| !stroke.curves.is_empty()));
+    assert_eq!(scene.bounds_min_max(), Some(points_box(&scene)));
+}
+
+#[test]
+fn without_curve_samples_scene_bounds_cover_the_curves() {
+    let scene = compile(&arc_and_spline(), &without_curve_samples());
+    let (mut min, mut max) = points_box(&scene);
+    for curve in scene.strokes.iter().flat_map(|stroke| &stroke.curves) {
+        let (low, high) = super::curve_bounds(curve);
+        min = Vector3::new(min.x.min(low.x), min.y.min(low.y), min.z.min(low.z));
+        max = Vector3::new(max.x.max(high.x), max.y.max(high.y), max.z.max(high.z));
+    }
+    assert_eq!(scene.bounds_min_max(), Some((min, max)));
+    // The top of the arc (radius 5 around (20, 0), through 90°) is between
+    // its ends.
+    assert!((max.y - 5.0).abs() < 1e-9, "{max:?}");
+    assert!(points_box(&scene).1.y < 5.0 - 1e-3);
+}
+
+#[test]
+fn curve_bounds_of_a_full_or_longer_sweep_is_the_whole_ellipse() {
+    for sweep in [std::f64::consts::TAU, -std::f64::consts::TAU, 7.0] {
+        let curve = Curve::Elliptic {
+            center: Vector3::new(1.0, 1.0, 0.0),
+            u: Vector3::new(3.0, 0.0, 0.0),
+            v: Vector3::new(0.0, 2.0, 0.0),
+            start: 0.4,
+            sweep,
+        };
+        let (min, max) = super::curve_bounds(&curve);
+        assert!(
+            (min.x + 2.0).abs() < 1e-12 && (max.x - 4.0).abs() < 1e-12,
+            "{sweep}"
+        );
+        assert!(
+            (min.y + 1.0).abs() < 1e-12 && (max.y - 3.0).abs() < 1e-12,
+            "{sweep}"
+        );
+    }
+}
+
+#[test]
+fn curve_bounds_accept_start_angles_outside_one_turn() {
+    // 10°..170° shifted by whole turns: same arc, same box.
+    for turns in [-2.0, -1.0, 1.0, 3.0] {
+        let curve = Curve::Elliptic {
+            center: Vector3::ZERO,
+            u: Vector3::UNIT_X,
+            v: Vector3::UNIT_Y,
+            start: 10f64.to_radians() + turns * std::f64::consts::TAU,
+            sweep: 160f64.to_radians(),
+        };
+        let (min, max) = super::curve_bounds(&curve);
+        assert!((max.y - 1.0).abs() < 1e-12, "{turns}: {max:?}");
+        assert!(
+            (min.y - 10f64.to_radians().sin()).abs() < 1e-9,
+            "{turns}: {min:?}"
+        );
+        assert!(
+            (max.x - 10f64.to_radians().cos()).abs() < 1e-9,
+            "{turns}: {max:?}"
+        );
+        assert!(
+            (min.x + 10f64.to_radians().cos()).abs() < 1e-9,
+            "{turns}: {min:?}"
+        );
+    }
 }
 
 // `LinetypeMode::Pattern`: a patterned curve stays one stroke that carries a
@@ -4300,217 +5259,6 @@ fn curve_pattern_matches_cut() {
     }
 }
 
-/// Every entity of `scene`'s primitives, as `(source handle, order)` over all
-/// four lists.
-fn orders_by_source(scene: &super::Scene) -> Vec<(Handle, u32)> {
-    let mut all: Vec<(Handle, u32)> = Vec::new();
-    all.extend(scene.strokes.iter().map(|p| (p.source.handle, p.order)));
-    all.extend(scene.fills.iter().map(|p| (p.source.handle, p.order)));
-    all.extend(scene.glyphs.iter().map(|p| (p.source.handle, p.order)));
-    all.extend(scene.pictures.iter().map(|p| (p.source.handle, p.order)));
-    all
-}
-
-#[test]
-fn order_follows_entity_emission_across_primitive_kinds() {
-    let mut doc = doc();
-    let first = doc
-        .add_entity(EntityType::Line(Line::from_coords(
-            0.0, 0.0, 0.0, 4.0, 0.0, 0.0,
-        )))
-        .unwrap();
-    let mask = doc
-        .add_entity(EntityType::Wipeout(crate::entities::Wipeout::rectangular(
-            Vector3::new(1.0, -1.0, 0.0),
-            2.0,
-            2.0,
-        )))
-        .unwrap();
-    let second = doc
-        .add_entity(EntityType::Line(Line::from_coords(
-            0.0, 1.0, 0.0, 4.0, 1.0, 0.0,
-        )))
-        .unwrap();
-    let text = doc
-        .add_entity(EntityType::Text(
-            Text::with_value("A", Vector3::ZERO).with_height(2.0),
-        ))
-        .unwrap();
-    let scene = compile(&doc, &CompileOptions::default());
-    let orders = orders_by_source(&scene);
-    let order_of = |handle: Handle| {
-        let found: Vec<u32> = orders
-            .iter()
-            .filter(|(source, _)| *source == handle)
-            .map(|(_, order)| *order)
-            .collect();
-        assert!(!found.is_empty(), "no primitive for {handle:?}");
-        assert!(
-            found.iter().all(|order| *order == found[0]),
-            "one entity, several ranks: {found:?}"
-        );
-        found[0]
-    };
-    assert!(!scene.fills.is_empty(), "the wipeout draws a fill");
-    let ranks = [first, mask, second, text].map(order_of);
-    assert!(
-        ranks.windows(2).all(|pair| pair[0] < pair[1]),
-        "ranks must grow in emission order: {ranks:?}"
-    );
-}
-
-#[test]
-fn every_primitive_of_a_mixed_drawing_has_a_rank() {
-    let mut doc = doc();
-    doc.add_entity(EntityType::Line(Line::from_coords(
-        0.0, 0.0, 0.0, 4.0, 0.0, 0.0,
-    )))
-    .unwrap();
-    add_dashed(&mut doc);
-    let mut dashed = Circle::from_coords(0.0, 0.0, 0.0, 3.0);
-    dashed.common.linetype = "DASHED".to_string();
-    doc.add_entity(EntityType::Circle(dashed)).unwrap();
-    doc.add_entity(EntityType::Wipeout(crate::entities::Wipeout::rectangular(
-        Vector3::ZERO,
-        2.0,
-        2.0,
-    )))
-    .unwrap();
-    doc.add_entity(EntityType::Text(
-        Text::with_value("A", Vector3::ZERO).with_height(2.0),
-    ))
-    .unwrap();
-    let mut wide = LwPolyline::new();
-    wide.vertices = vec![
-        LwVertex::new(Vector2::new(0.0, 5.0)),
-        LwVertex::new(Vector2::new(4.0, 5.0)),
-    ];
-    wide.constant_width = 0.5;
-    doc.add_entity(EntityType::LwPolyline(wide)).unwrap();
-    doc.add_entity(EntityType::Point(Point::new())).unwrap();
-    let scene = compile(&doc, &CompileOptions::default());
-    assert!(scene.strokes.len() > 3 && !scene.fills.is_empty());
-    assert!(
-        orders_by_source(&scene).iter().all(|(_, order)| *order > 0),
-        "a primitive was left without a rank"
-    );
-    // A sheet with a model viewport goes through the clip and the viewport frame.
-    doc.add_entity_to_layout(
-        EntityType::Viewport(Box::new(model_window(Vector3::ZERO, 4.0, 4.0, 4.0))),
-        "Layout1",
-    )
-    .unwrap();
-    let sheet = compile(&doc, &layout("Layout1"));
-    assert!(!sheet.strokes.is_empty());
-    assert!(
-        orders_by_source(&sheet).iter().all(|(_, order)| *order > 0),
-        "a sheet primitive was left without a rank"
-    );
-}
-
-#[test]
-fn insert_children_get_their_own_order() {
-    let mut doc = doc();
-    let mut record = BlockRecord::new("PAIR");
-    let block = doc.allocate_handle();
-    record.set_handle(block);
-    doc.block_records.add(record).unwrap();
-    let mut a = Line::from_coords(0.0, 0.0, 0.0, 1.0, 0.0, 0.0);
-    a.common.owner_handle = block;
-    let a = doc.add_entity(EntityType::Line(a)).unwrap();
-    let mut b = Line::from_coords(0.0, 1.0, 0.0, 1.0, 1.0, 0.0);
-    b.common.owner_handle = block;
-    let b = doc.add_entity(EntityType::Line(b)).unwrap();
-    doc.add_entity(EntityType::Insert(Insert::new("PAIR", Vector3::ZERO)))
-        .unwrap();
-    let scene = compile(&doc, &CompileOptions::default());
-    let rank = |handle: Handle| {
-        scene
-            .strokes
-            .iter()
-            .find(|stroke| stroke.source.handle == handle)
-            .expect("child stroke")
-            .order
-    };
-    let (first, second) = (rank(a), rank(b));
-    assert!(first > 0);
-    assert_eq!(second, first + 1, "children take consecutive ranks");
-}
-
-#[test]
-fn viewport_clip_keeps_order() {
-    let mut doc = doc();
-    let circle = doc
-        .add_entity(EntityType::Circle(Circle::from_coords(0.0, 0.0, 0.0, 2.5)))
-        .unwrap();
-    let window = doc
-        .add_entity_to_layout(
-        EntityType::Viewport(Box::new(model_window(Vector3::ZERO, 4.0, 4.0, 4.0))),
-            "Layout1",
-        )
-        .unwrap();
-    let scene = compile(&doc, &layout("Layout1"));
-    let pieces: Vec<u32> = scene
-        .strokes
-        .iter()
-        .filter(|stroke| stroke.source.handle == circle)
-        .map(|stroke| stroke.order)
-        .collect();
-    assert!(pieces.len() > 1, "the window cuts the circle in pieces");
-    assert!(pieces[0] > 0);
-    // The rank is the circle's own, and the border, drawn last, ranks after it.
-    let border = scene
-        .strokes
-        .iter()
-        .filter(|stroke| stroke.source.handle == window)
-        .map(|stroke| stroke.order)
-        .collect::<Vec<_>>();
-    assert!(!border.is_empty(), "the viewport border is drawn");
-    assert!(
-        border.iter().all(|rank| pieces.iter().all(|piece| rank > piece)),
-        "border {border:?} must rank after content {pieces:?}"
-    );
-    assert!(
-        pieces.iter().all(|order| *order == pieces[0]),
-        "pieces of one stroke keep its rank: {pieces:?}"
-    );
-}
-
-fn single_rank(scene: &super::Scene, handle: Handle) -> usize {
-    let mut ranks: Vec<u32> = orders_by_source(scene)
-        .into_iter()
-        .filter(|(source, _)| *source == handle)
-        .map(|(_, order)| order)
-        .collect();
-    assert!(ranks.len() > 1, "expected several primitives, got {ranks:?}");
-    ranks.sort_unstable();
-    ranks.dedup();
-    ranks.len()
-}
-
-#[test]
-fn a_multiline_mtext_has_one_rank() {
-    let mut doc = doc();
-    let text = MText::with_value(r"first\Psecond", Vector3::ZERO).with_height(2.0);
-    let handle = doc.add_entity(EntityType::MText(Box::new(text))).unwrap();
-    let scene = compile(&doc, &CompileOptions::default());
-    assert_eq!(single_rank(&scene, handle), 1);
-}
-
-#[test]
-fn a_multileader_with_text_has_one_rank() {
-    let mut doc = doc();
-    let leader = crate::entities::MultiLeader::with_text(
-        "note",
-        Vector3::new(10.0, 5.0, 0.0),
-        vec![Vector3::ZERO, Vector3::new(8.0, 4.0, 0.0)],
-    );
-    let handle = doc
-        .add_entity(EntityType::MultiLeader(Box::new(leader)))
-        .unwrap();
-    let scene = compile(&doc, &CompileOptions::default());
-    assert_eq!(single_rank(&scene, handle), 1);
-}
 
 #[test]
 fn pattern_mode_strokes_and_clipped_pieces_keep_their_source_order() {
@@ -4575,362 +5323,6 @@ fn pattern_mode_strokes_and_clipped_pieces_keep_their_source_order() {
     assert!(ranks(dashed_line)[0] > ranks(dashed)[0]);
 }
 
-
-fn without_curve_samples() -> CompileOptions {
-    CompileOptions {
-        curve_samples: false,
-        ..CompileOptions::default()
-    }
-}
-
-/// A stroke compiled without chord samples carries the start of each curve
-/// and the end of the last one.
-fn assert_curve_ends_only(stroke: &super::Stroke) {
-    assert!(!stroke.curves.is_empty());
-    assert_eq!(stroke.points.len(), stroke.curves.len() + 1, "{stroke:?}");
-    for (point, curve) in stroke.points.iter().zip(&stroke.curves) {
-        let start = super::curves::sample_curve(curve, 1)[0];
-        assert!((*point - start).length() < 1e-9, "{point:?} vs {start:?}");
-    }
-    let last = *super::curves::sample_curve(stroke.curves.last().unwrap(), 1)
-        .last()
-        .unwrap();
-    assert!((*stroke.points.last().unwrap() - last).length() < 1e-9);
-}
-
-#[test]
-fn without_curve_samples_a_circle_keeps_two_points() {
-    let mut doc = doc();
-    doc.add_entity(EntityType::Circle(Circle::from_coords(0.0, 0.0, 0.0, 5.0)))
-        .unwrap();
-    let scene = compile(&doc, &without_curve_samples());
-    assert_eq!(scene.strokes.len(), 1);
-    assert_eq!(scene.strokes[0].curves.len(), 1);
-    assert_eq!(scene.strokes[0].points.len(), 2);
-    assert_curve_ends_only(&scene.strokes[0]);
-}
-
-#[test]
-fn without_curve_samples_a_polyline_keeps_its_vertices() {
-    let mut doc = doc();
-    let mut poly = LwPolyline::new();
-    poly.vertices = vec![
-        LwVertex::with_bulge(Vector2::new(0.0, 0.0), 1.0),
-        LwVertex::new(Vector2::new(10.0, 0.0)),
-        LwVertex::new(Vector2::new(10.0, 10.0)),
-    ];
-    doc.add_entity(EntityType::LwPolyline(poly)).unwrap();
-    let scene = compile(&doc, &without_curve_samples());
-    assert_eq!(scene.strokes.len(), 1);
-    let stroke = &scene.strokes[0];
-    let expected = [
-        Vector3::new(0.0, 0.0, 0.0),
-        Vector3::new(10.0, 0.0, 0.0),
-        Vector3::new(10.0, 10.0, 0.0),
-    ];
-    assert_eq!(stroke.points.len(), expected.len(), "{:?}", stroke.points);
-    for (point, vertex) in stroke.points.iter().zip(expected) {
-        assert!((*point - vertex).length() < 1e-9, "{point:?} vs {vertex:?}");
-    }
-    assert_curve_ends_only(stroke);
-}
-
-#[test]
-fn without_curve_samples_dashes_keep_their_ends() {
-    let mut doc = doc();
-    add_dashed(&mut doc);
-    let mut circle = Circle::from_coords(0.0, 0.0, 0.0, 5.0);
-    circle.common.linetype = "DASHED".to_string();
-    doc.add_entity(EntityType::Circle(circle)).unwrap();
-    let scene = compile(&doc, &without_curve_samples());
-    let dashes: Vec<_> = scene
-        .strokes
-        .iter()
-        .filter(|stroke| !stroke.curves.is_empty())
-        .collect();
-    assert!(dashes.len() > 2, "expected several dashes");
-    for dash in dashes {
-        assert_curve_ends_only(dash);
-    }
-    let vertices: usize = scene.strokes.iter().map(|stroke| stroke.points.len()).sum();
-    assert_eq!(scene.dash_vertices, vertices);
-}
-
-#[test]
-fn without_curve_samples_viewport_clip_pieces_keep_their_ends() {
-    let mut doc = doc();
-    doc.add_entity(EntityType::Circle(Circle::from_coords(0.0, 0.0, 0.0, 2.5)))
-        .unwrap();
-    doc.add_entity_to_layout(
-        EntityType::Viewport(Box::new(model_window(Vector3::ZERO, 4.0, 4.0, 4.0))),
-        "Layout1",
-    )
-    .unwrap();
-    let options = CompileOptions {
-        curve_samples: false,
-        ..layout("Layout1")
-    };
-    let scene = compile(&doc, &options);
-    let pieces: Vec<_> = scene
-        .strokes
-        .iter()
-        .filter(|stroke| !stroke.curves.is_empty())
-        .collect();
-    assert!(pieces.len() >= 4, "the window cuts the circle in four arcs");
-    for piece in pieces {
-        assert_curve_ends_only(piece);
-    }
-}
-
-#[test]
-fn curve_bounds_cover_the_whole_arc() {
-    let curve = Curve::Elliptic {
-        center: Vector3::ZERO,
-        u: Vector3::UNIT_X,
-        v: Vector3::UNIT_Y,
-        start: 10f64.to_radians(),
-        sweep: 160f64.to_radians(),
-    };
-    let (min, max) = super::curve_bounds(&curve);
-    assert!((max.y - 1.0).abs() < 1e-12, "{max:?}");
-    assert!((min.y - 10f64.to_radians().sin()).abs() < 1e-12, "{min:?}");
-    assert!((max.x - 10f64.to_radians().cos()).abs() < 1e-12, "{max:?}");
-    assert!((min.x + 10f64.to_radians().cos()).abs() < 1e-12, "{min:?}");
-    assert!(min.z.abs() < 1e-12 && max.z.abs() < 1e-12);
-
-    // A clockwise sweep through the bottom of the circle.
-    let curve = Curve::Elliptic {
-        center: Vector3::new(1.0, 2.0, 3.0),
-        u: Vector3::new(2.0, 0.0, 0.0),
-        v: Vector3::new(0.0, 2.0, 0.0),
-        start: 0.0,
-        sweep: -FRAC_PI_2 * 2.0,
-    };
-    let (min, max) = super::curve_bounds(&curve);
-    assert!((min.y - 0.0).abs() < 1e-12 && (max.y - 2.0).abs() < 1e-12);
-    assert!((min.x + 1.0).abs() < 1e-12 && (max.x - 3.0).abs() < 1e-12);
-    assert!((min.z - 3.0).abs() < 1e-12 && (max.z - 3.0).abs() < 1e-12);
-
-    let line = Curve::Line {
-        start: Vector3::new(4.0, -1.0, 0.0),
-        end: Vector3::new(-2.0, 5.0, 1.0),
-    };
-    let (min, max) = super::curve_bounds(&line);
-    assert_eq!(min, Vector3::new(-2.0, -1.0, 0.0));
-    assert_eq!(max, Vector3::new(4.0, 5.0, 1.0));
-}
-
-fn rational_cubic_point(points: [Vector3; 4], weights: [f64; 4], t: f64) -> Vector3 {
-    let s = 1.0 - t;
-    let basis = [s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t];
-    let mut sum = Vector3::ZERO;
-    let mut weight = 0.0;
-    for index in 0..4 {
-        sum = sum + points[index] * (basis[index] * weights[index]);
-        weight += basis[index] * weights[index];
-    }
-    sum * (1.0 / weight)
-}
-
-fn assert_cubic_inside_its_bounds(points: [Vector3; 4], weights: [f64; 4]) {
-    let curve = Curve::Cubic {
-        p0: points[0],
-        p1: points[1],
-        p2: points[2],
-        p3: points[3],
-        weights,
-    };
-    let (min, max) = super::curve_bounds(&curve);
-    for step in 0..1000 {
-        let point = rational_cubic_point(points, weights, step as f64 / 999.0);
-        if !(point.x.is_finite() && point.y.is_finite() && point.z.is_finite()) {
-            continue;
-        }
-        let slack = 1e-9 * (1.0 + point.length());
-        assert!(
-            point.x >= min.x - slack && point.y >= min.y - slack && point.z >= min.z - slack,
-            "{point:?} below {min:?}"
-        );
-        assert!(
-            point.x <= max.x + slack && point.y <= max.y + slack && point.z <= max.z + slack,
-            "{point:?} above {max:?}"
-        );
-    }
-}
-
-#[test]
-fn curve_bounds_contain_a_rational_cubic() {
-    let points = [
-        Vector3::new(0.0, 0.0, 0.0),
-        Vector3::new(1.0, 4.0, 2.0),
-        Vector3::new(5.0, -3.0, -1.0),
-        Vector3::new(6.0, 1.0, 0.5),
-    ];
-    assert_cubic_inside_its_bounds(points, [1.0, 3.0, 0.5, 1.0]);
-}
-
-#[test]
-fn curve_bounds_sample_a_cubic_with_a_non_positive_weight() {
-    let points = [
-        Vector3::new(0.0, 0.0, 0.0),
-        Vector3::new(1.0, 4.0, 2.0),
-        Vector3::new(5.0, -3.0, -1.0),
-        Vector3::new(6.0, 1.0, 0.5),
-    ];
-    let weights = [1.0, -0.2, 0.5, 1.0];
-    let (min, max) = super::curve_bounds(&Curve::Cubic {
-        p0: points[0],
-        p1: points[1],
-        p2: points[2],
-        p3: points[3],
-        weights,
-    });
-    // The box is that of 64 evaluated samples: the ends are in it, the
-    // control points need not be.
-    for t in [0.0, 1.0] {
-        let point = rational_cubic_point(points, weights, t);
-        assert!(point.x >= min.x - 1e-9 && point.x <= max.x + 1e-9);
-        assert!(point.y >= min.y - 1e-9 && point.y <= max.y + 1e-9);
-    }
-    assert!(min.x.is_finite() && max.x.is_finite());
-}
-
-#[test]
-fn scene_bounds_include_curve_extents() {
-    let mut doc = doc();
-    doc.add_entity(EntityType::Circle(Circle::from_coords(0.0, 0.0, 0.0, 5.0)))
-        .unwrap();
-    let scene = compile(&doc, &without_curve_samples());
-    let (min, max) = scene.bounds_min_max().expect("bounds");
-    assert!(
-        (min.x + 5.0).abs() < 1e-9 && (max.x - 5.0).abs() < 1e-9,
-        "{min:?} {max:?}"
-    );
-    assert!(
-        (min.y + 5.0).abs() < 1e-9 && (max.y - 5.0).abs() < 1e-9,
-        "{min:?} {max:?}"
-    );
-}
-
-#[test]
-fn curve_samples_default_is_unchanged() {
-    assert!(CompileOptions::default().curve_samples);
-    let mut doc = doc();
-    doc.add_entity(EntityType::Circle(Circle::from_coords(0.0, 0.0, 0.0, 5.0)))
-        .unwrap();
-    let scene = compile(&doc, &CompileOptions::default());
-    assert_eq!(scene.strokes.len(), 1);
-    // 10° steps over a full turn.
-    assert_eq!(scene.strokes[0].points.len(), 37);
-    assert_eq!(scene.strokes[0].curves.len(), 1);
-}
-
-fn points_box(scene: &super::Scene) -> (Vector3, Vector3) {
-    let mut min = Vector3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
-    let mut max = Vector3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-    for point in scene.strokes.iter().flat_map(|stroke| &stroke.points) {
-        min = Vector3::new(min.x.min(point.x), min.y.min(point.y), min.z.min(point.z));
-        max = Vector3::new(max.x.max(point.x), max.y.max(point.y), max.z.max(point.z));
-    }
-    (min, max)
-}
-
-fn arc_and_spline() -> CadDocument {
-    let mut doc = doc();
-    doc.add_entity(EntityType::Arc(Arc::from_center_radius_angles(
-        Vector3::new(20.0, 0.0, 0.0),
-        5.0,
-        0.3,
-        2.0,
-    )))
-    .unwrap();
-    // The control points reach y = 4, the curve stays below.
-    doc.add_entity(EntityType::Spline(Spline::from_control_points(
-        3,
-        vec![
-            Vector3::new(0.0, 3.0, 0.0),
-            Vector3::new(1.0, 4.0, 0.0),
-            Vector3::new(2.0, 3.0, 0.0),
-            Vector3::new(3.0, 4.0, 0.0),
-        ],
-    )))
-    .unwrap();
-    doc
-}
-
-#[test]
-fn default_scene_bounds_are_the_bounds_of_the_points() {
-    let scene = compile(&arc_and_spline(), &CompileOptions::default());
-    assert!(scene.strokes.iter().all(|stroke| !stroke.curves.is_empty()));
-    assert_eq!(scene.bounds_min_max(), Some(points_box(&scene)));
-}
-
-#[test]
-fn without_curve_samples_scene_bounds_cover_the_curves() {
-    let scene = compile(&arc_and_spline(), &without_curve_samples());
-    let (mut min, mut max) = points_box(&scene);
-    for curve in scene.strokes.iter().flat_map(|stroke| &stroke.curves) {
-        let (low, high) = super::curve_bounds(curve);
-        min = Vector3::new(min.x.min(low.x), min.y.min(low.y), min.z.min(low.z));
-        max = Vector3::new(max.x.max(high.x), max.y.max(high.y), max.z.max(high.z));
-    }
-    assert_eq!(scene.bounds_min_max(), Some((min, max)));
-    // The top of the arc (radius 5 around (20, 0), through 90°) is between
-    // its ends.
-    assert!((max.y - 5.0).abs() < 1e-9, "{max:?}");
-    assert!(points_box(&scene).1.y < 5.0 - 1e-3);
-}
-
-#[test]
-fn curve_bounds_of_a_full_or_longer_sweep_is_the_whole_ellipse() {
-    for sweep in [std::f64::consts::TAU, -std::f64::consts::TAU, 7.0] {
-        let curve = Curve::Elliptic {
-            center: Vector3::new(1.0, 1.0, 0.0),
-            u: Vector3::new(3.0, 0.0, 0.0),
-            v: Vector3::new(0.0, 2.0, 0.0),
-            start: 0.4,
-            sweep,
-        };
-        let (min, max) = super::curve_bounds(&curve);
-        assert!(
-            (min.x + 2.0).abs() < 1e-12 && (max.x - 4.0).abs() < 1e-12,
-            "{sweep}"
-        );
-        assert!(
-            (min.y + 1.0).abs() < 1e-12 && (max.y - 3.0).abs() < 1e-12,
-            "{sweep}"
-        );
-    }
-}
-
-#[test]
-fn curve_bounds_accept_start_angles_outside_one_turn() {
-    // 10°..170° shifted by whole turns: same arc, same box.
-    for turns in [-2.0, -1.0, 1.0, 3.0] {
-        let curve = Curve::Elliptic {
-            center: Vector3::ZERO,
-            u: Vector3::UNIT_X,
-            v: Vector3::UNIT_Y,
-            start: 10f64.to_radians() + turns * std::f64::consts::TAU,
-            sweep: 160f64.to_radians(),
-        };
-        let (min, max) = super::curve_bounds(&curve);
-        assert!((max.y - 1.0).abs() < 1e-12, "{turns}: {max:?}");
-        assert!(
-            (min.y - 10f64.to_radians().sin()).abs() < 1e-9,
-            "{turns}: {min:?}"
-        );
-        assert!(
-            (max.x - 10f64.to_radians().cos()).abs() < 1e-9,
-            "{turns}: {max:?}"
-        );
-        assert!(
-            (min.x + 10f64.to_radians().cos()).abs() < 1e-9,
-            "{turns}: {min:?}"
-        );
-    }
-}
-
 /// A dense dashed sheet compiles to tens of millions of strokes, so every byte
 /// of `Stroke` costs tens of megabytes, and twice that while the list grows.
 /// The pattern stays behind a pointer and the insert path is shared so a
@@ -4991,12 +5383,11 @@ fn insert_patterned_line(
 }
 
 /// A block named `name` holding `line`. Returns the block and line handles.
-fn add_block_patterned_line(doc: &mut CadDocument, name: &str, line: Line) -> (Handle, Handle) {
+fn add_block_patterned_line(doc: &mut CadDocument, name: &str, mut line: Line) -> (Handle, Handle) {
     let mut record = BlockRecord::new(name);
     let block = doc.allocate_handle();
     record.set_handle(block);
     doc.block_records.add(record).unwrap();
-    let mut line = line;
     line.common.owner_handle = block;
     let handle = doc.add_entity(EntityType::Line(line)).unwrap();
     (block, handle)
@@ -5068,7 +5459,7 @@ fn patterned_stroke_in_a_scaled_insert_carries_the_scaled_pattern() {
             .filter(|stroke| stroke.source.handle == line)
             .collect();
         assert_eq!(strokes.len(), 1, "scale {scale}");
-        let pattern = strokes[0].pattern.as_deref().copied().expect("a patterned stroke");
+        let pattern = strokes[0].pattern.as_deref().expect("a patterned stroke");
         let elements = &scene.patterns[pattern.pattern as usize];
         assert_eq!(elements.len(), 2, "scale {scale}: {elements:?}");
         assert!((elements[0] - scale).abs() < 1e-6 * scale, "{elements:?}");
@@ -5319,6 +5710,7 @@ fn viewport_of_a_scaled_insert_applies_each_scale_once() {
     }
 }
 
+
 // Linetype elements that carry the shape flag with shape 0, no style and
 // scale 0, as some files store plain dashes, have nothing to draw: they are
 // plain dashes, gaps and dots.
@@ -5503,4 +5895,288 @@ fn shape_mark_in_a_truetype_style_emits_no_empty_glyph_run() {
     let scene = compile(&doc, &options);
     assert!(scene.glyphs.iter().all(|glyph| !glyph.text.is_empty()));
     assert!(scene.glyphs.is_empty(), "{} glyph runs", scene.glyphs.len());
+}
+
+#[test]
+fn formatted_mtext_wraps_at_its_width() {
+    let mut doc = doc();
+    let words = "word ".repeat(40);
+    let mut mtext = MText::with_value(&format!(r"{{\C8;{words}}}"), Vector3::ZERO).with_height(1.0);
+    mtext.rectangle_width = 20.0;
+    doc.add_entity(EntityType::MText(Box::new(mtext))).unwrap();
+    let scene = compile(&doc, &CompileOptions::default());
+    let (min, max) = scene.bounds_min_max().unwrap();
+    assert!(max.x - min.x < 21.0, "one line {:.2} wide", max.x - min.x);
+    assert!(max.y - min.y > 5.0, "{:.2} tall: not wrapped", max.y - min.y);
+}
+
+#[test]
+fn mtext_background_mask_and_frame_are_drawn() {
+    let compile_with = |flags: i32| {
+        let mut doc = doc();
+        let mut mtext = MText::with_value("HUONE 101", Vector3::ZERO).with_height(2.5);
+        mtext.background_fill_flags = flags;
+        mtext.background_color = Color::from_index(1);
+        doc.add_entity(EntityType::MText(Box::new(mtext))).unwrap();
+        compile(&doc, &CompileOptions::default())
+    };
+    let plain = compile_with(0);
+    assert!(plain.fills.is_empty());
+    let masked = compile_with(1);
+    assert_eq!(masked.fills.len(), 1);
+    assert!(!masked.fills[0].background);
+    assert!(compile_with(3).fills[0].background);
+    let framed = compile_with(19);
+    assert_eq!(framed.fills.len(), 1);
+    assert_eq!(framed.strokes.len(), plain.strokes.len() + 1);
+}
+
+#[test]
+fn hatch_over_the_pattern_line_cap_is_a_light_fill() {
+    let mut doc = doc();
+    let mut pattern = crate::entities::HatchPattern::new("FINE");
+    pattern.lines.push(crate::entities::HatchPatternLine {
+        angle: 0.0,
+        base_point: Vector2::new(0.0, 0.0),
+        offset: Vector2::new(0.0, 0.01),
+        dash_lengths: Vec::new(),
+    });
+    let mut hatch = Hatch::with_pattern(pattern);
+    let mut path = BoundaryPath::new();
+    path.add_edge(BoundaryEdge::Polyline(PolylineEdge::new(
+        vec![
+            Vector2::new(0.0, 0.0),
+            Vector2::new(50.0, 0.0),
+            Vector2::new(50.0, 30.0),
+            Vector2::new(0.0, 30.0),
+        ],
+        true,
+    )));
+    hatch.paths.push(path);
+    doc.add_entity(EntityType::Hatch(Box::new(hatch))).unwrap();
+    let options = CompileOptions { max_hatch_pattern_lines: Some(1_000), ..Default::default() };
+    let scene = compile(&doc, &options);
+    assert!(scene.strokes.is_empty());
+    assert_eq!(scene.fills.len(), 1);
+    assert_eq!(scene.fallbacks.len(), 1);
+    assert!(compile(&doc, &CompileOptions::default()).strokes.len() > 2_000);
+}
+
+/// #1087: the light fill standing in for an over-dense pattern stays inside
+/// the contours. An Outer hatch with a concave ring, a hole in it, a second
+/// island and text box paths outside the area paints none of the concavity,
+/// the hole, the space between the islands or the text boxes.
+#[test]
+fn over_dense_outer_hatch_fill_keeps_to_its_contours() {
+    use crate::entities::BoundaryPathFlags;
+    let mut doc = doc();
+    let mut pattern = crate::entities::HatchPattern::new("ANSI31");
+    pattern.lines.push(crate::entities::HatchPatternLine {
+        angle: std::f64::consts::FRAC_PI_4,
+        base_point: Vector2::new(0.0, 0.0),
+        offset: Vector2::new(-0.0884, 0.0884),
+        dash_lengths: Vec::new(),
+    });
+    let mut hatch = Hatch::with_pattern(pattern);
+    hatch.style = crate::entities::HatchStyleType::Outer;
+    let ring = |points: &[(f64, f64)], flags: u32| {
+        let mut path = BoundaryPath::new();
+        path.flags = BoundaryPathFlags::from_bits(flags);
+        path.add_edge(BoundaryEdge::Polyline(PolylineEdge::new(
+            points.iter().map(|&(x, y)| Vector2::new(x, y)).collect(),
+            true,
+        )));
+        path
+    };
+    // An L: the concavity is the square (20..40, 20..40).
+    hatch.paths.push(ring(&[(0.0, 0.0), (40.0, 0.0), (40.0, 20.0), (20.0, 20.0), (20.0, 40.0), (0.0, 40.0)], 1));
+    hatch.paths.push(ring(&[(4.0, 4.0), (10.0, 4.0), (10.0, 10.0), (4.0, 10.0)], 0));
+    hatch.paths.push(ring(&[(60.0, 0.0), (80.0, 0.0), (80.0, 20.0), (60.0, 20.0)], 1));
+    // Label boxes outside the area, one bridging the islands' gap.
+    hatch.paths.push(ring(&[(42.0, 5.0), (58.0, 5.0), (58.0, 9.0), (42.0, 9.0)], 8));
+    hatch.paths.push(ring(&[(25.0, 25.0), (35.0, 25.0), (35.0, 30.0), (25.0, 30.0)], 8));
+    doc.add_entity(EntityType::Hatch(Box::new(hatch))).unwrap();
+    let options = CompileOptions { max_hatch_pattern_lines: Some(16), ..Default::default() };
+    let scene = compile(&doc, &options);
+    assert_eq!(scene.fallbacks.len(), 1);
+    assert_eq!(scene.fills.len(), 1);
+    let painted = |x: f64, y: f64| {
+        scene.fills[0].triangles.chunks_exact(3).any(|t| {
+            let side = |a: Vector3, b: Vector3| (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x);
+            let (d1, d2, d3) = (side(t[0], t[1]), side(t[1], t[2]), side(t[2], t[0]));
+            !((d1 < 0.0 || d2 < 0.0 || d3 < 0.0) && (d1 > 0.0 || d2 > 0.0 || d3 > 0.0))
+        })
+    };
+    assert!(painted(2.0, 30.0), "the L's band is painted");
+    assert!(painted(70.0, 10.0), "the second island is painted");
+    for (x, y, what) in [
+        (30.0, 32.0, "the concavity"),
+        (7.0, 7.0, "the hole"),
+        (50.0, 7.0, "the text box between the islands"),
+        (50.0, 15.0, "the space between the islands"),
+        (30.0, 27.0, "the text box in the concavity"),
+    ] {
+        assert!(!painted(x, y), "{what} at ({x}, {y}) is painted");
+    }
+}
+
+/// #1087: a text box that starts inside a concave ring and crosses into its
+/// concavity cuts no hole that leaks: the fill keeps out of the concavity.
+#[test]
+fn over_dense_hatch_fill_ignores_a_text_box_crossing_its_ring() {
+    use crate::entities::BoundaryPathFlags;
+    let mut doc = doc();
+    let mut pattern = crate::entities::HatchPattern::new("ANSI31");
+    pattern.lines.push(crate::entities::HatchPatternLine {
+        angle: std::f64::consts::FRAC_PI_4,
+        base_point: Vector2::new(0.0, 0.0),
+        offset: Vector2::new(-0.0884, 0.0884),
+        dash_lengths: Vec::new(),
+    });
+    let mut hatch = Hatch::with_pattern(pattern);
+    let ring = |points: &[(f64, f64)], flags: u32| {
+        let mut path = BoundaryPath::new();
+        path.flags = BoundaryPathFlags::from_bits(flags);
+        path.add_edge(BoundaryEdge::Polyline(PolylineEdge::new(
+            points.iter().map(|&(x, y)| Vector2::new(x, y)).collect(),
+            true,
+        )));
+        path
+    };
+    hatch.paths.push(ring(&[(0.0, 0.0), (40.0, 0.0), (40.0, 20.0), (20.0, 20.0), (20.0, 40.0), (0.0, 40.0)], 1));
+    // Starts inside the L, crosses the concavity and leaves through its far side.
+    hatch.paths.push(ring(&[(10.0, 18.0), (38.0, 18.0), (38.0, 24.0), (10.0, 24.0)], 8));
+    doc.add_entity(EntityType::Hatch(Box::new(hatch))).unwrap();
+    let options = CompileOptions { max_hatch_pattern_lines: Some(16), ..Default::default() };
+    let scene = compile(&doc, &options);
+    assert_eq!(scene.fills.len(), 1);
+    let painted = |x: f64, y: f64| {
+        scene.fills[0].triangles.chunks_exact(3).any(|t| {
+            let side = |a: Vector3, b: Vector3| (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x);
+            let (d1, d2, d3) = (side(t[0], t[1]), side(t[1], t[2]), side(t[2], t[0]));
+            !((d1 < 0.0 || d2 < 0.0 || d3 < 0.0) && (d1 > 0.0 || d2 > 0.0 || d3 > 0.0))
+        })
+    };
+    assert!(painted(2.0, 30.0), "the L's band is painted");
+    for (x, y) in [(25.0, 22.0), (30.0, 32.0), (35.0, 30.0)] {
+        assert!(!painted(x, y), "the concavity at ({x}, {y}) is painted");
+    }
+    let area: f64 = scene.fills[0]
+        .triangles
+        .chunks_exact(3)
+        .map(|t| ((t[1].x - t[0].x) * (t[2].y - t[0].y) - (t[2].x - t[0].x) * (t[1].y - t[0].y)).abs() / 2.0)
+        .sum();
+    assert!((area - 1200.0).abs() < 1e-6, "the fill covers {area}, the L 1200");
+}
+
+/// #1087: a text box that lies inside its ring but overlaps another hole of
+/// that ring (an island or another text box) cuts no hole: overlapping holes
+/// make the triangulation spill past the boundary.
+#[test]
+fn over_dense_hatch_fill_ignores_a_text_box_overlapping_another_hole() {
+    use crate::entities::BoundaryPathFlags;
+    let ring = |points: &[(f64, f64)], flags: u32| {
+        let mut path = BoundaryPath::new();
+        path.flags = BoundaryPathFlags::from_bits(flags);
+        path.add_edge(BoundaryEdge::Polyline(PolylineEdge::new(
+            points.iter().map(|&(x, y)| Vector2::new(x, y)).collect(),
+            true,
+        )));
+        path
+    };
+    let l = [(0.0, 0.0), (40.0, 0.0), (40.0, 20.0), (20.0, 20.0), (20.0, 40.0), (0.0, 40.0)];
+    let island = [(2.0, 12.0), (18.0, 12.0), (18.0, 18.0), (2.0, 18.0)];
+    // Each box lies wholly inside the L; the first overlaps the island, the
+    // third the second (kept, being listed first).
+    let boxes = [
+        [(4.0, 15.0), (16.0, 15.0), (16.0, 26.0), (4.0, 26.0)],
+        [(30.0, 2.0), (38.0, 2.0), (38.0, 10.0), (30.0, 10.0)],
+        [(24.0, 4.0), (34.0, 4.0), (34.0, 8.0), (24.0, 8.0)],
+    ];
+    for style in [crate::entities::HatchStyleType::Outer, crate::entities::HatchStyleType::Normal] {
+        let mut doc = doc();
+        let mut pattern = crate::entities::HatchPattern::new("ANSI31");
+        pattern.lines.push(crate::entities::HatchPatternLine {
+            angle: std::f64::consts::FRAC_PI_4,
+            base_point: Vector2::new(0.0, 0.0),
+            offset: Vector2::new(-0.0884, 0.0884),
+            dash_lengths: Vec::new(),
+        });
+        let mut hatch = Hatch::with_pattern(pattern);
+        hatch.style = style;
+        hatch.paths.push(ring(&l, 1));
+        hatch.paths.push(ring(&island, 16));
+        for b in &boxes {
+            hatch.paths.push(ring(b, 8));
+        }
+        doc.add_entity(EntityType::Hatch(Box::new(hatch))).unwrap();
+        let options = CompileOptions { max_hatch_pattern_lines: Some(16), ..Default::default() };
+        let scene = compile(&doc, &options);
+        assert_eq!(scene.fills.len(), 1);
+        let triangles = &scene.fills[0].triangles;
+        let painted = |x: f64, y: f64| {
+            triangles.chunks_exact(3).any(|t| {
+                let side = |a: Vector3, b: Vector3| (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x);
+                let (d1, d2, d3) = (side(t[0], t[1]), side(t[1], t[2]), side(t[2], t[0]));
+                !((d1 < 0.0 || d2 < 0.0 || d3 < 0.0) && (d1 > 0.0 || d2 > 0.0 || d3 > 0.0))
+            })
+        };
+        for (x, y) in [(25.0, 22.0), (30.0, 32.0), (35.0, 30.0), (22.0, 38.0)] {
+            assert!(!painted(x, y), "{style:?}: the concavity at ({x}, {y}) is painted");
+        }
+        assert!(painted(2.0, 30.0), "{style:?}: the L's band is painted");
+        assert!(!painted(10.0, 13.0), "{style:?}: the island is painted");
+        // The box listed first keeps its label clear; the ones that overlap
+        // a hole do not.
+        assert!(!painted(34.0, 9.0), "{style:?}: the kept text box is painted");
+        assert!(painted(26.0, 6.0), "{style:?}: the dropped text box is not painted");
+        assert!(painted(10.0, 22.0), "{style:?}: the box over the island is not painted");
+        let area: f64 = triangles
+            .chunks_exact(3)
+            .map(|t| ((t[1].x - t[0].x) * (t[2].y - t[0].y) - (t[2].x - t[0].x) * (t[1].y - t[0].y)).abs() / 2.0)
+            .sum();
+        // The L (1200) less the island (96) and the kept box (64).
+        assert!((area - 1040.0).abs() < 1e-6, "{style:?}: the fill covers {area}");
+    }
+}
+
+#[test]
+fn leader_hook_line_runs_one_arrow_toward_the_annotation() {
+    let mut doc = doc();
+    let style = doc.dim_styles.get_mut("Standard").unwrap();
+    style.dimasz = 2.0;
+    style.dimscale = 1.0;
+    let mut leader = crate::entities::Leader::new();
+    leader.add_vertex(Vector3::new(0.0, 0.0, 0.0));
+    leader.add_vertex(Vector3::new(10.0, 10.0, 0.0));
+    leader.hookline_enabled = true;
+    doc.add_entity(EntityType::Leader(leader)).unwrap();
+    let scene = compile(&doc, &CompileOptions::default());
+    let at = |p: Vector3, x: f64, y: f64| (p.x - x).abs() < 1e-6 && (p.y - y).abs() < 1e-6;
+    // How far a point is from the nearest stroke.
+    let off = |x: f64, y: f64| {
+        let mut nearest = f64::MAX;
+        for pair in scene.strokes.iter().flat_map(|stroke| stroke.points.windows(2)) {
+            let (ax, ay, bx, by) = (pair[0].x, pair[0].y, pair[1].x, pair[1].y);
+            let (dx, dy) = (bx - ax, by - ay);
+            let length = dx * dx + dy * dy;
+            let t = if length > 0.0 {
+                (((x - ax) * dx + (y - ay) * dy) / length).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            nearest = nearest.min((ax + dx * t - x).hypot(ay + dy * t - y));
+        }
+        nearest
+    };
+    // The last vertex is where the hook ends: the leader's last segment
+    // runs to one arrow before it, and nothing is drawn past it.
+    let hook = scene.strokes.iter().flat_map(|stroke| stroke.points.windows(2)).any(|pair| {
+        (at(pair[0], 8.0, 10.0) && at(pair[1], 10.0, 10.0))
+            || (at(pair[0], 10.0, 10.0) && at(pair[1], 8.0, 10.0))
+    });
+    assert!(hook, "no hook from (8, 10) to (10, 10)");
+    assert!(off(4.0, 5.0) < 1e-6, "the last segment does not run to the start of the hook");
+    assert!(off(9.5, 9.5) > 0.3, "the last segment runs to the last vertex");
+    assert!(off(11.0, 10.0) > 0.9, "something is drawn past the last vertex");
 }

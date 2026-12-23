@@ -10,6 +10,12 @@ pub enum ProxyGraphicErrorReason {
     PayloadLength,
     InvalidValue,
     InvalidString,
+    /// The stream is over 1 MiB.
+    TooLarge,
+    /// More than 65,536 records.
+    TooManyRecords,
+    /// Transform pushes nested deeper than 16.
+    TransformNesting,
 }
 
 /// Location of a checked proxy decoding or encoding failure.
@@ -56,16 +62,23 @@ impl CheckedProxyGraphics {
             record_type: None,
             reason,
         };
+        if data.len() > MAX_PROXY_GRAPHICS_BYTES {
+            return Err(header_error(R::TooLarge));
+        }
         let total = read_u32(data, 0).ok_or_else(|| header_error(R::Framing))? as usize;
         let count = read_u32(data, 4).ok_or_else(|| header_error(R::Framing))? as usize;
         if total != data.len() || total < HEADER_SIZE {
             return Err(header_error(R::Framing));
+        }
+        if count > MAX_PROXY_GRAPHICS_RECORDS {
+            return Err(header_error(R::TooManyRecords));
         }
         if count > (total - HEADER_SIZE) / RECORD_HEADER_SIZE {
             return Err(header_error(R::Count));
         }
         let mut records = Vec::with_capacity(count);
         let mut offset = HEADER_SIZE;
+        let mut depth = 0usize;
         for index in 0..count {
             let mut error = ProxyGraphicError {
                 record_index: Some(index),
@@ -84,15 +97,26 @@ impl CheckedProxyGraphics {
                 return Err(error);
             }
             let payload = &data[offset + RECORD_HEADER_SIZE..end];
-            let command = super::records::decode(kind, payload).map_err(|reason| {
+            let command = records::decode(kind, payload).map_err(|reason| {
                 error.reason = reason;
                 error.clone()
             })?;
             if command.is_none() {
                 validate_payload(kind, payload).map_err(|reason| {
                     error.reason = reason;
-                    error
+                    error.clone()
                 })?;
+            }
+            match kind {
+                29 | 30 => {
+                    depth += 1;
+                    if depth > MAX_PROXY_TRANSFORM_DEPTH {
+                        error.reason = R::TransformNesting;
+                        return Err(error);
+                    }
+                }
+                31 => depth = depth.saturating_sub(1),
+                _ => {}
             }
             records.push(
                 command
@@ -120,13 +144,22 @@ impl CheckedProxyGraphics {
     pub fn encode_checked(&self) -> Result<Vec<u8>, ProxyGraphicError> {
         use ProxyGraphicErrorReason as R;
         let mut output = vec![0; HEADER_SIZE];
-        let count = u32::try_from(self.records.len()).map_err(|_| ProxyGraphicError {
+        if self.records.len() > MAX_PROXY_GRAPHICS_RECORDS {
+            return Err(ProxyGraphicError {
+                record_index: None,
+                byte_offset: 4,
+                record_type: None,
+                reason: R::TooManyRecords,
+            });
+        }
+        let count = u32::try_from(self.records.len()).map_err(|_out_of_range| ProxyGraphicError {
             record_index: None,
             byte_offset: 4,
             record_type: None,
             reason: R::Overflow,
         })?;
         output[4..8].copy_from_slice(&count.to_le_bytes());
+        let mut depth = 0usize;
         for (index, record) in self.records.iter().enumerate() {
             let mut error = ProxyGraphicError {
                 record_index: Some(index),
@@ -144,13 +177,24 @@ impl CheckedProxyGraphics {
                 CheckedProxyGraphicRecord::FillOff => (21, Vec::new()),
                 CheckedProxyGraphicRecord::UnicodeText(text) => (36, encode_unicode_text(text)),
                 CheckedProxyGraphicRecord::Command(command) => {
-                    super::records::encode(command).ok_or_else(|| error.clone())?
+                    records::encode(command).ok_or_else(|| error.clone())?
                 }
                 CheckedProxyGraphicRecord::Unknown { record_type, data } => {
                     (*record_type, data.clone())
                 }
             };
             error.record_type = Some(kind);
+            match kind {
+                29 | 30 => {
+                    depth += 1;
+                    if depth > MAX_PROXY_TRANSFORM_DEPTH {
+                        error.reason = R::TransformNesting;
+                        return Err(error);
+                    }
+                }
+                31 => depth = depth.saturating_sub(1),
+                _ => {}
+            }
             validate_payload(kind, &payload).map_err(|reason| {
                 error.reason = reason;
                 error.clone()
@@ -184,7 +228,7 @@ impl CheckedProxyGraphics {
 
 fn validate_payload(kind: u32, data: &[u8]) -> Result<(), ProxyGraphicErrorReason> {
     use ProxyGraphicErrorReason as R;
-    if super::records::decode(kind, data)?.is_some() {
+    if records::decode(kind, data)?.is_some() {
         return Ok(());
     }
     match kind {

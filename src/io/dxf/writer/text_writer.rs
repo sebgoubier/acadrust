@@ -14,6 +14,11 @@ pub struct DxfTextWriter<W: Write> {
     /// Reusable stack buffer for formatting numbers without heap allocation.
     fmt_buf: [u8; 64],
     encoding: Option<crate::io::dxf::code_page::LegacyEncoding>,
+    /// Pre-2007 output without a legacy `encoding`: UTF-8 text whose escapes
+    /// the reader still decodes (see `set_legacy_utf8`).
+    legacy_utf8: bool,
+    /// Decimal places of real values (`None`: as many as round-trip).
+    precision: Option<u8>,
 }
 
 impl<W: Write> DxfTextWriter<W> {
@@ -23,7 +28,15 @@ impl<W: Write> DxfTextWriter<W> {
             writer,
             fmt_buf: [0u8; 64],
             encoding: None,
+            legacy_utf8: false,
+            precision: None,
         }
+    }
+
+    /// Write real values rounded to `places` decimal places (0 to 16), the
+    /// accuracy a DXF save asks for; trailing zeros are left off.
+    pub fn set_precision(&mut self, places: u8) {
+        self.precision = Some(places.min(16));
     }
 
     /// Select the declared code page for a pre-2007 DXF.
@@ -31,11 +44,23 @@ impl<W: Write> DxfTextWriter<W> {
         self.encoding = Some(encoding);
     }
 
+    /// Mark a pre-2007 DXF whose code page names no legacy encoding (`ASCII`,
+    /// `UTF-8`). Its text is written as UTF-8, but the reader still decodes its
+    /// escapes, so a backslash that starts one is written as `\U+005C` (#868).
+    pub(crate) fn set_legacy_utf8(&mut self) {
+        self.legacy_utf8 = true;
+    }
+
     fn write_text_crlf(&mut self, value: &str) -> Result<()> {
         if let Some(encoding) = self.encoding {
             let bytes = crate::io::dxf::code_page::encode_legacy_string(value, encoding);
             self.write_value_crlf(&bytes)
         } else {
+            let value = if self.legacy_utf8 {
+                crate::io::dxf::code_page::escape_legacy_backslashes(value)
+            } else {
+                std::borrow::Cow::Borrowed(value)
+            };
             self.write_value_crlf(value.as_bytes())
         }
     }
@@ -101,6 +126,36 @@ impl<W: Write> DxfTextWriter<W> {
             return 5;
         }
         let abs = value.abs();
+        if let Some(places) = self.precision.filter(|_| abs < 1e15) {
+            let places = places as usize;
+            let mut cursor = Cursor::new(&mut self.fmt_buf[..]);
+            #[expect(clippy::let_underscore_must_use, reason = "below 1e15 with at most 16 places takes at most 34 of the 64 bytes")]
+            let _ = write!(cursor, "{value:.places$}");
+            let mut len = cursor.position() as usize;
+            // Trailing zeros are left off ("2.5", not "2.5000").
+            if self.fmt_buf[..len].contains(&b'.') {
+                while self.fmt_buf[len - 1] == b'0' {
+                    len -= 1;
+                }
+                if self.fmt_buf[len - 1] == b'.' {
+                    len -= 1;
+                }
+            }
+            // A value that rounds to zero is written as zero, without a sign.
+            if self.fmt_buf[..len] == *b"-0" {
+                self.fmt_buf[0] = b'0';
+                len = 1;
+            }
+            // A whole number keeps the decimal point real values carry.
+            if !self.fmt_buf[..len].contains(&b'.') {
+                self.fmt_buf[len] = b'.';
+                self.fmt_buf[len + 1] = b'0';
+                len += 2;
+            }
+            self.fmt_buf[len] = b'\r';
+            self.fmt_buf[len + 1] = b'\n';
+            return len + 2;
+        }
         if abs > 0.0 && abs < 1e-15 {
             // Very small magnitude: {:.16} would lose all significance.
             // Use scientific notation with full precision instead.
@@ -134,6 +189,7 @@ impl<W: Write> DxfTextWriter<W> {
         // which trimming trailing zeros cannot clean up because the tail digits
         // are rounding noise, not zeros.  write! into a Cursor<&mut [u8]> does
         // not allocate.
+        #[expect(clippy::let_underscore_must_use, reason = "the longest value of this range takes 35 of the 64 bytes")]
         let _ = write!(cursor, "{}", value);
         let mut len = cursor.position() as usize;
         // `{}` prints whole numbers without a fractional part ("15" not "15.0");
@@ -177,14 +233,11 @@ impl<W: Write> DxfStreamWriter for DxfTextWriter<W> {
         } else {
             value
         };
-        // DXF text format is line-based: literal newlines in string values
-        // would corrupt the file.  Replace them with the MText paragraph
-        // marker \P which is the standard convention in DXF/DWG ecosystems.
+        // DXF text format is line-based: a line feed or carriage return in a
+        // value is written with the caret convention AutoCAD uses (^J, ^M),
+        // which the reader decodes back.
         if value.contains('\n') || value.contains('\r') {
-            let sanitized = value
-                .replace("\r\n", "\\P")
-                .replace('\r', "\\P")
-                .replace('\n', "\\P");
+            let sanitized = value.replace('\r', "^M").replace('\n', "^J");
             self.write_text_crlf(&sanitized)?;
         } else {
             self.write_text_crlf(value)?;
@@ -361,6 +414,31 @@ mod tests {
         assert!(output.contains("2.0\r\n"));
         assert!(output.contains(" 30\r\n"));
         assert!(output.contains("3.0\r\n"));
+    }
+
+    /// A save's decimal places round each real value and leave off trailing
+    /// zeros; a whole number keeps its ".0", and a value that rounds to zero
+    /// loses its sign.
+    #[test]
+    fn precision_rounds_real_values() {
+        let written = |places: u8, value: f64| {
+            let mut buf = Vec::new();
+            {
+                let mut writer = DxfTextWriter::new(&mut buf);
+                writer.set_precision(places);
+                writer.write_double(10, value).unwrap();
+            }
+            String::from_utf8(buf).unwrap().lines().nth(1).unwrap().to_string()
+        };
+        assert_eq!(written(4, 1.234_567_89), "1.2346");
+        assert_eq!(written(4, 2.5), "2.5");
+        assert_eq!(written(4, 943.920_153), "943.9202");
+        assert_eq!(written(0, 12.6), "13.0");
+        assert_eq!(written(2, 7.0), "7.0");
+        assert_eq!(written(3, -0.000_1), "0.0");
+        assert_eq!(written(3, -1.000_4), "-1.0");
+        assert_eq!(written(16, 0.1), "0.1");
+        assert_eq!(written(6, 2.0e15), "2.0000000000000000e15");
     }
 
     #[test]

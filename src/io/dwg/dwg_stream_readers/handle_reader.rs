@@ -144,17 +144,22 @@ fn read_smc(data: &[u8]) -> Result<(i64, usize)> {
             // Final byte: bits 0-5 = value, bit 6 = sign
             add_bits(&mut value, (b & 0x3F) as u64, shift)?;
             break;
-        } else {
-            add_bits(&mut value, (b & 0x7F) as u64, shift)?;
-            shift += 7;
         }
+        add_bits(&mut value, (b & 0x7F) as u64, shift)?;
+        shift += 7;
     }
 
-    let signed_value = value as i64;
-    if (last_byte & 0x40) != 0 {
-        Ok((-signed_value, i))
+    // A negative magnitude of 2^63 is i64::MIN; a positive one does not fit.
+    let signed_value = if (last_byte & 0x40) != 0 {
+        0i64.checked_sub_unsigned(value)
     } else {
-        Ok((signed_value, i))
+        i64::try_from(value).ok()
+    };
+    match signed_value {
+        Some(signed_value) => Ok((signed_value, i)),
+        None => Err(DxfError::InvalidFormat(format!(
+            "AcDb:Handles: an offset of magnitude {value} does not fit in an i64"
+        ))),
     }
 }
 
@@ -249,6 +254,7 @@ mod tests {
         let internal = read_handle_map(&TWO_HANDLES).unwrap();
         assert_eq!(public.len(), 2);
         assert_eq!(internal.len(), public.len());
+        #[expect(clippy::iter_over_hash_type, reason = "each entry is checked on its own")]
         for (handle, offset) in &public {
             assert_eq!(internal.get(handle), Some(offset));
         }
@@ -270,7 +276,7 @@ mod tests {
         let mut pairs = vec![0xFF; 10];
         pairs.push(0x01); // last handle byte
         pairs.push(0x00); // offset 0
-        assert!(read_handle_map(&section(&pairs)).is_err());
+        read_handle_map(&section(&pairs)).unwrap_err();
     }
 
     #[test]
@@ -278,7 +284,7 @@ mod tests {
         let mut pairs = vec![0x01]; // handle 1
         pairs.extend_from_slice(&[0xFF; 10]);
         pairs.push(0x00); // last offset byte
-        assert!(read_handle_map(&section(&pairs)).is_err());
+        read_handle_map(&section(&pairs)).unwrap_err();
     }
 
     /// The tenth byte sits at a shift of 63, so only its lowest bit fits in
@@ -288,7 +294,7 @@ mod tests {
         let mut pairs = vec![0xFF; 9];
         pairs.push(0x02);
         pairs.push(0x00);
-        assert!(read_handle_map(&section(&pairs)).is_err());
+        read_handle_map(&section(&pairs)).unwrap_err();
     }
 
     #[test]
@@ -296,7 +302,7 @@ mod tests {
         let mut pairs = vec![0x01];
         pairs.extend_from_slice(&[0xFF; 9]);
         pairs.push(0x02); // final offset byte, value 2, positive
-        assert!(read_handle_map(&section(&pairs)).is_err());
+        read_handle_map(&section(&pairs)).unwrap_err();
     }
 
     /// Continuation bytes with no bits in them still may not run past bit 63.
@@ -305,7 +311,7 @@ mod tests {
         let mut pairs = vec![0x80; 10];
         pairs.push(0x00);
         pairs.push(0x00);
-        assert!(read_handle_map(&section(&pairs)).is_err());
+        read_handle_map(&section(&pairs)).unwrap_err();
     }
 
     /// Guard: the widest handle that does fit still reads.
@@ -341,5 +347,22 @@ mod tests {
             handles.sort_unstable();
             assert_eq!(handles, [5, 8]);
         }
+    }
+
+    /// Nine continuation bytes and a final byte of 0x41: magnitude 2^63,
+    /// negative, which is exactly i64::MIN.
+    #[test]
+    fn an_offset_of_minus_two_to_the_63_reads_as_i64_min() {
+        let mut bytes = vec![0x80; 9];
+        bytes.push(0x41);
+        assert_eq!(read_smc(&bytes).unwrap(), (i64::MIN, 10));
+    }
+
+    /// The same magnitude, positive, does not fit in an i64.
+    #[test]
+    fn a_positive_offset_of_two_to_the_63_is_an_error() {
+        let mut bytes = vec![0x80; 9];
+        bytes.push(0x01);
+        read_smc(&bytes).unwrap_err();
     }
 }

@@ -20,11 +20,13 @@
 //! |---|---|---|
 //! | 257/0 | 2RD start, 2RD end | fixed line |
 //! | 257/5 | BD length | line continuing the previous element |
+//! | 257/6 | BD length | line ending where the next element starts, along it |
 //! | 257/9 | — | line tangent to the curves before and after it |
 //! | 257/10 | BD, BS, BS, 2BD, BD, BD, 2BD first point, BL, 3 x BS, 2BD second point | line through two points |
 //! | 258/0 | 2RD centre, BD radius | whole circle |
 //! | 258/1 | 2RD centre, 2RD start | whole circle |
 //! | 258/2 | 2RD start, mid, end | fixed arc |
+//! | 258/9 | 2RD start | arc from the start point, ending tangent to the next element |
 //! | 258/21 | BD radius, BD length, B clockwise | arc continuing the previous element |
 //! | 258/13 | BD radius, 2RD end | arc from the previous line, through the end point |
 //! | 258/15 | BD radius, 2RD start | arc from the start point onto the next line |
@@ -66,6 +68,10 @@ pub enum AlignmentElementKind {
     FixedLine { start: Vector2, end: Vector2 },
     /// Line continuing the previous element.
     FloatingLine { length: f64 },
+    /// Line of `length` ending where the next element starts, along it.
+    FloatingLineOnNext { length: f64 },
+    /// Arc from `start`, ending tangent to the start of the next element.
+    FloatingArcOnNext { start: Vector2 },
     /// Line tangent to the fixed arcs before and after it.
     FreeLine,
     /// Arc through start, mid, and end points.
@@ -117,9 +123,10 @@ pub enum AlignmentElementKind {
         offset: f64,
         from: f64,
         to: f64,
+        shape: SpiralShape,
     },
     /// Line from a stored point, then a spiral into the next curve.
-    LineSpiralInto { start: Vector2, spiral: f64 },
+    LineSpiralInto { start: Vector2, spiral: f64, shape: SpiralShape },
     /// Spiral from a stored point and direction, curvature rising to `1/radius`.
     SpiralIn {
         start: Vector2,
@@ -141,6 +148,7 @@ pub enum AlignmentElementKind {
         spiral_in: f64,
         radius: f64,
         spiral_out: f64,
+        shape: SpiralShape,
     },
     /// Spiral from the previous curvature to `1/radius`, then an arc.
     FloatingSpiralCurve {
@@ -148,6 +156,7 @@ pub enum AlignmentElementKind {
         radius: f64,
         arc_length: f64,
         clockwise: bool,
+        shape: SpiralShape,
     },
     /// Arc then spiral to zero curvature, ending at the next line's first point.
     FloatingCurveSpiral {
@@ -155,26 +164,27 @@ pub enum AlignmentElementKind {
         arc_length: f64,
         spiral: f64,
         clockwise: bool,
+        shape: SpiralShape,
     },
     /// Spiral from the previous curvature to zero, tangent to the next line.
-    FreeSpiral,
+    FreeSpiral { shape: SpiralShape },
     /// Spiral out of the previous curve and spiral into the next one, with
     /// `A1 / A2 = ratio`.
-    FreeSpiralSpiralCurves { ratio: f64 },
+    FreeSpiralSpiralCurves { ratio: f64, shape: SpiralShape },
     /// Spiral out of the previous curve, a line, spiral into the next
     /// curve: by both spiral lengths, or by the line's length with equal
     /// `A` on both spirals.
-    FreeSpiralLineSpiralCurves { spirals: Option<(f64, f64)>, line: Option<f64> },
+    FreeSpiralLineSpiralCurves { spirals: Option<(f64, f64)>, line: Option<f64>, shape: SpiralShape },
     /// Spiral of `length` between the previous and next lines, curvature
     /// rising from the first line (`incurve`) or falling onto the second.
-    FreeSpiralBetweenLines { length: f64, incurve: bool },
+    FreeSpiralBetweenLines { length: f64, incurve: bool, shape: SpiralShape },
     /// Two spirals meeting without a curve between the previous and next
     /// lines.
-    FreeSpiralSpiralLines { spiral_in: f64, spiral_out: f64 },
+    FreeSpiralSpiralLines { spiral_in: f64, spiral_out: f64, shape: SpiralShape },
     /// Spiral from the previous line into an arc that ends at `end`.
-    FloatingSpiralCurveTo { spiral: f64, radius: f64, end: Vector2 },
+    FloatingSpiralCurveTo { spiral: f64, radius: f64, end: Vector2, shape: SpiralShape },
     /// Spiral out of the previous curve, then a line.
-    FloatingSpiralLine { spiral: f64, line: f64 },
+    FloatingSpiralLine { spiral: f64, line: f64, shape: SpiralShape },
     /// Spiral from a stored point and direction, curvature running from
     /// `1/start_radius` to `1/end_radius`.
     CompoundSpiral {
@@ -184,6 +194,7 @@ pub enum AlignmentElementKind {
         length: f64,
         end_radius: f64,
         clockwise: bool,
+        shape: SpiralShape,
     },
     /// Spiral continuing the previous element, curvature running to
     /// `1/end_radius` (zero when it is not finite).
@@ -200,6 +211,7 @@ pub enum AlignmentElementKind {
         spiral_in: f64,
         through: Vector2,
         end: Vector2,
+        shape: SpiralShape,
     },
     /// Line from the previous element's end to `end`.
     FloatingLineTo { end: Vector2 },
@@ -215,6 +227,7 @@ pub enum AlignmentElementKind {
         spiral_in: f64,
         radius: f64,
         end: Vector2,
+        shape: SpiralShape,
     },
     /// Spiral-curve-spiral and a reverse spiral-curve-spiral from the
     /// previous line's end to the next line; the second arc takes up the
@@ -250,6 +263,42 @@ pub enum AlignmentElementKind {
     Other { element_type: i32, constraint: Option<i32> },
 }
 
+impl AlignmentElementKind {
+    /// Whether the element is one of the line kinds (a fixed, floating,
+    /// free or from-point line): a tangent label labels a line element.
+    pub fn is_line(&self) -> bool {
+        matches!(
+            self,
+            Self::FixedLine { .. }
+                | Self::FloatingLine { .. }
+                | Self::FloatingLineOnNext { .. }
+                | Self::FreeLine
+                | Self::FloatingLineFrom { .. }
+        )
+    }
+
+    /// Whether the element is one of the arc kinds (a fixed, floating,
+    /// free, to/from-point or three-centered arc, a circle, a widening
+    /// or a best fit): a curve label labels an arc element. A spiral
+    /// kind is neither (see [`Self::is_line`]).
+    pub fn is_arc(&self) -> bool {
+        matches!(
+            self,
+            Self::FixedArc { .. }
+                | Self::FloatingArc { .. }
+                | Self::FloatingArcToPoint { .. }
+                | Self::FloatingArcFromPoint { .. }
+                | Self::FreeArc { .. }
+                | Self::FloatingArcOnNext { .. }
+                | Self::Circle { .. }
+                | Self::ThreeCenteredArc { .. }
+                | Self::WideningCurves { .. }
+                | Self::WideningCompoundReverse { .. }
+                | Self::BestFitArc { .. }
+        )
+    }
+}
+
 /// One source point of a best-fit arc's regression record.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -266,7 +315,7 @@ pub struct BestFitPoint {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SpiralShape {
-    /// Linear in arc length (type 256), and types not decoded.
+    /// Linear in arc length (type 256).
     #[default]
     Clothoid,
     /// `(1 - cos(pi x/X)) / 2` against the tangent offset, with
@@ -284,6 +333,9 @@ pub enum SpiralShape {
     CubicParabola,
     /// `2t^2`, then `1 - 2(1-t)^2`, of arc length (262).
     Biquadratic,
+    /// A definition code not decoded (264 NSW cubic, the offset types from
+    /// 1048832): kept as read, never drawn as another shape.
+    Other(i32),
 }
 
 impl SpiralShape {
@@ -294,13 +346,14 @@ impl SpiralShape {
             259 => Self::Bloss,
             260 => Self::CubicParabola,
             261 => Self::Sinusoidal,
+            256 => Self::Clothoid,
             262 => Self::Biquadratic,
-            _ => Self::Clothoid,
+            other => Self::Other(other),
         }
     }
 
     /// The spiral definition code the records store.
-    pub(crate) fn code(self) -> i32 {
+    pub fn code(self) -> i32 {
         match self {
             Self::Clothoid => 256,
             Self::SineHalfWave => 257,
@@ -309,7 +362,13 @@ impl SpiralShape {
             Self::CubicParabola => 260,
             Self::Sinusoidal => 261,
             Self::Biquadratic => 262,
+            Self::Other(code) => code,
         }
+    }
+
+    /// Whether this crate draws the shape: not a code it does not decode.
+    pub fn solved(self) -> bool {
+        !matches!(self, Self::Other(_))
     }
 
     /// Whether a spiral of `length` ending at `radius` has this shape's
@@ -317,6 +376,7 @@ impl SpiralShape {
     pub(crate) fn length_ok(self, length: f64, radius: f64) -> bool {
         match self {
             Self::SineHalfWave => 3.0 * SINE_HALF_WAVE_X * length * length < radius * radius,
+            Self::Other(_) => false,
             _ => true,
         }
     }
@@ -371,7 +431,7 @@ fn gauss(f: impl Fn(f64) -> f64, a: f64, b: f64) -> f64 {
 
 /// A spiral given as a tangent offset `y(x)` from the tangent at its
 /// zero-curvature end: its `X`, `y` and the slope `y'`.
-#[allow(clippy::type_complexity)]
+#[expect(clippy::type_complexity, reason = "a tuple of results that its callers destructure at once")]
 fn offset_curve(shape: SpiralShape, length: f64, r: f64) -> (f64, Box<dyn Fn(f64) -> f64>, Box<dyn Fn(f64) -> f64>) {
     // The value halving `[lo, hi]` finds where `f` rises through zero.
     let halve = |f: &dyn Fn(f64) -> f64, mut lo: f64, mut hi: f64| {
@@ -451,10 +511,10 @@ impl KeyValue {
 }
 
 /// One class key: `BL (type << 24 | id)`, then its value (see [`KeyValue`]).
-pub(super) fn read_key(bits: &mut Bits) -> Option<(u32, KeyValue)> {
+pub(super) fn read_key(bits: &mut Bits<'_>) -> Option<(u32, KeyValue)> {
     let key = bits.bit_long()? as u32;
     // A list holds at least two bits per value.
-    let count = |bits: &mut Bits| usize::try_from(bits.bit_long()?).ok().filter(|n| *n <= bits.remaining() / 2);
+    let count = |bits: &mut Bits<'_>| usize::try_from(bits.bit_long()?).ok().filter(|n| *n <= bits.remaining() / 2);
     let value = match key >> 24 {
         0x01 | 0x0A | 0x0D => KeyValue::Long(bits.bit_long()?),
         0x02 => KeyValue::Double(bits.bit_double()?),
@@ -501,7 +561,7 @@ pub(super) fn read_key(bits: &mut Bits) -> Option<(u32, KeyValue)> {
 }
 
 /// One class key read past (see [`read_key`]).
-pub(super) fn key(bits: &mut Bits) -> Option<()> {
+pub(super) fn key(bits: &mut Bits<'_>) -> Option<()> {
     read_key(bits).map(|_| ())
 }
 
@@ -519,7 +579,7 @@ pub(super) fn key(bits: &mut Bits) -> Option<()> {
 /// (Civil 3D 2013 properties), 0x0400FExx / 0x1200FFxx (profile flags).
 // ponytail: the 65 and 7-bit runs are skipped by length (constant layout
 // in every sample); name their fields once a drawing varies them.
-pub(super) fn read_keys(bits: &mut Bits) -> Option<()> {
+pub(super) fn read_keys(bits: &mut Bits<'_>) -> Option<()> {
     class_keys(bits)?;
     bits.pos += 65;
     bits.bit_double()?;
@@ -533,7 +593,7 @@ pub(super) fn read_keys(bits: &mut Bits) -> Option<()> {
 /// reference there (1, 16 and 32 observed; the fixed-length site data
 /// that follows has the same layout, so the fields after it read the
 /// same).
-pub(super) fn class_keys(bits: &mut Bits) -> Option<()> {
+pub(super) fn class_keys(bits: &mut Bits<'_>) -> Option<()> {
     (class_header(bits)? == KEYED).then_some(())?;
     for _ in 0..bits.bits_value(8)? {
         key(bits)?;
@@ -547,7 +607,7 @@ pub(super) fn class_keys(bits: &mut Bits) -> Option<()> {
 pub(super) const KEYED: u8 = 0b01_0101;
 
 /// `BL 80, 0, 80, 80, 0, BL`, then the 6-bit tag it returns.
-pub(super) fn class_header(bits: &mut Bits) -> Option<u8> {
+pub(super) fn class_header(bits: &mut Bits<'_>) -> Option<u8> {
     for want in [80, 0, 80, 80, 0] {
         (bits.bit_long()? == want).then_some(())?;
     }
@@ -555,10 +615,12 @@ pub(super) fn class_header(bits: &mut Bits) -> Option<u8> {
     bits.bits_value(6)
 }
 
-/// An alignment's own fields after [`read_keys`]: BL first element id, BD,
-/// BD start station, 7 criteria bits, BD track gauge, 1 bit, BL, then the
-/// element count.
+/// An alignment's own fields after [`read_keys`]: BL id of the element
+/// holding the reference point, BD its fraction along that element, BD the
+/// reference point's station, 7 criteria bits, BD track gauge, 1 bit, BL,
+/// then the element count.
 struct Section2 {
+    reference: AlignmentReference,
     start_station: f64,
     /// The track gauge (rail alignments).
     gauge: f64,
@@ -586,8 +648,8 @@ fn section2_with(data: &[u8], start: usize, end: usize, run: usize) -> Option<Se
     bits.bits(2)?;
     bits.pos += 64;
     bits.pos += 7;
-    bits.bit_long()?;
-    bits.bit_double()?;
+    let element = bits.bit_long()?;
+    let fraction = bits.bit_double()?;
     let start_station = bits.bit_double()?;
     let criteria_at = bits.pos;
     bits.pos += 7;
@@ -606,7 +668,8 @@ fn section2_with(data: &[u8], start: usize, end: usize, run: usize) -> Option<Se
         _ => element_list_at(data, bits.pos, end).is_some(),
     };
     listed.then_some(())?;
-    Some(Section2 { start_station, gauge, criteria_at, count_at: bits.pos })
+    let reference = AlignmentReference { element, fraction, station: start_station };
+    Some(Section2 { reference, start_station, gauge, criteria_at, count_at: bits.pos })
 }
 
 /// Design elements found in a main stream, keyed by their own ids.
@@ -654,27 +717,27 @@ fn record_at(data: &[u8], pos: usize, end: usize, last: bool) -> Option<(Alignme
     })
 }
 
-type Tail = Box<dyn Fn(&mut Bits) -> bool>;
+type Tail = Box<dyn Fn(&mut Bits<'_>) -> bool>;
 
 /// The fields after an element record, by kind: spirals' BDs and a free
 /// arc's optional block.
 fn tails(kind: &AlignmentElementKind) -> Vec<Tail> {
-    fn bds(bits: &mut Bits, want: &[f64]) -> bool {
+    fn bds(bits: &mut Bits<'_>, want: &[f64]) -> bool {
         want.iter().all(|w| bits.bit_double() == Some(*w))
     }
     match kind {
         AlignmentElementKind::SpiralIn { .. } | AlignmentElementKind::CompoundSpiral { .. } => {
-            vec![Box::new(|b: &mut Bits| bds(b, &[0.0, 0.0, 1.0]))]
+            vec![Box::new(|b: &mut Bits<'_>| bds(b, &[0.0, 0.0, 1.0]))]
         }
-        AlignmentElementKind::SpiralOut { .. } => vec![Box::new(|b: &mut Bits| {
+        AlignmentElementKind::SpiralOut { .. } => vec![Box::new(|b: &mut Bits<'_>| {
             (0..4).all(|_| b.raw_double().is_some_and(f64::is_finite)) && bds(b, &[0.0, 0.0, 1.0])
         })],
-        AlignmentElementKind::PlacedSpiral { .. } => vec![Box::new(|b: &mut Bits| bds(b, &[0.0, 1.0]))],
+        AlignmentElementKind::PlacedSpiral { .. } => vec![Box::new(|b: &mut Bits<'_>| bds(b, &[0.0, 1.0]))],
         AlignmentElementKind::FreeArc { .. } => vec![
-            Box::new(|_: &mut Bits| true),
-            Box::new(|b: &mut Bits| bds(b, &[0.0; 5]) && b.bit_long() == Some(1) && bds(b, &[1.0])),
+            Box::new(|_: &mut Bits<'_>| true),
+            Box::new(|b: &mut Bits<'_>| bds(b, &[0.0; 5]) && b.bit_long() == Some(1) && bds(b, &[1.0])),
         ],
-        _ => vec![Box::new(|_: &mut Bits| true)],
+        _ => vec![Box::new(|_: &mut Bits<'_>| true)],
     }
 }
 
@@ -724,13 +787,13 @@ fn type_end(data: &[u8], pos: usize, end: usize) -> Option<usize> {
     Some(pos + 37 + if flagged { 8 } else { 0 })
 }
 
-fn raw_bit_long(bits: &mut Bits) -> Option<i32> {
+fn raw_bit_long(bits: &mut Bits<'_>) -> Option<i32> {
     // Only the full-width BL form: a type written compactly is not a header.
     (bits.bit()? == false && bits.bit()? == false).then_some(())?;
     bits.raw_long()
 }
 
-fn read_element(bits: &mut Bits, member: Option<usize>, after_type: Option<usize>) -> Option<AlignmentElement> {
+fn read_element(bits: &mut Bits<'_>, member: Option<usize>, after_type: Option<usize>) -> Option<AlignmentElement> {
     let element_type = raw_bit_long(bits)?;
     let mut closed = false;
     // `BS 0 / 2` covers the usual flag and type bytes up to the type's
@@ -769,10 +832,13 @@ fn read_element(bits: &mut Bits, member: Option<usize>, after_type: Option<usize
         }
         constraint
     };
-    let id = bits.bit_short()?;
-    let previous = bits.bit_short()?;
-    let next = bits.bit_short()?;
-    let point = |bits: &mut Bits| Some(Vector2::new(bits.raw_double()?, bits.raw_double()?));
+    // The element's id and its neighbours' are BL: below 256 a BL and a BS
+    // keep the same bits, from 256 the BL takes its 32-bit form (#1417).
+    let mut link = || i16::try_from(bits.bit_long()?).ok();
+    let id = link()?;
+    let previous = link()?;
+    let next = link()?;
+    let point = |bits: &mut Bits<'_>| Some(Vector2::new(bits.raw_double()?, bits.raw_double()?));
     let long = if matches!(element_type, 268 | 269) {
         long_group(bits, element_type == 269)
     } else {
@@ -789,8 +855,12 @@ fn read_element(bits: &mut Bits, member: Option<usize>, after_type: Option<usize
         (257, Some(5)) => AlignmentElementKind::FloatingLine {
             length: bits.bit_double()?,
         },
+        (257, Some(6)) => AlignmentElementKind::FloatingLineOnNext {
+            length: bits.bit_double()?,
+        },
+        (258, Some(9)) => AlignmentElementKind::FloatingArcOnNext { start: point(bits)? },
         (257, Some(10)) => {
-            let bd_point = |bits: &mut Bits| Some(Vector2::new(bits.bit_double()?, bits.bit_double()?));
+            let bd_point = |bits: &mut Bits<'_>| Some(Vector2::new(bits.bit_double()?, bits.bit_double()?));
             bits.bit_double()?;
             bits.bit_short()?;
             bits.bit_short()?;
@@ -855,9 +925,10 @@ fn read_element(bits: &mut Bits, member: Option<usize>, after_type: Option<usize
             radius: bits.bit_double()?,
         },
         (259, Some(5)) => {
-            bits.bit_long()?;
+            let shape = SpiralShape::from_code(bits.bit_long()?);
             let clockwise = bits.bit()?;
             AlignmentElementKind::OffsetSpiral {
+                shape,
                 point: point(bits)?,
                 direction: point(bits)?,
                 start_radius: bits.bit_double()?,
@@ -874,6 +945,7 @@ fn read_element(bits: &mut Bits, member: Option<usize>, after_type: Option<usize
             let clockwise = bits.bit()?;
             if code == 2 {
                 AlignmentElementKind::CompoundSpiral {
+                    shape,
                     start: point(bits)?,
                     direction: point(bits)?,
                     start_radius: bits.bit_double()?,
@@ -907,16 +979,18 @@ fn read_element(bits: &mut Bits, member: Option<usize>, after_type: Option<usize
             }
         }
         (260, Some(0)) => {
-            bits.bit_long()?;
+            let shape = SpiralShape::from_code(bits.bit_long()?);
             AlignmentElementKind::FreeSpiralCurveSpiral {
+                shape,
                 spiral_in: bits.bit_double()?,
                 radius: bits.bit_double()?,
                 spiral_out: bits.bit_double()?,
             }
         }
         (260, Some(6)) => {
-            bits.bit_long()?;
+            let shape = SpiralShape::from_code(bits.bit_long()?);
             AlignmentElementKind::FloatingSpiralCurve {
+                shape,
                 spiral: bits.bit_double()?,
                 radius: bits.bit_double()?,
                 arc_length: bits.bit_double()?,
@@ -924,8 +998,9 @@ fn read_element(bits: &mut Bits, member: Option<usize>, after_type: Option<usize
             }
         }
         (260, Some(7)) => {
-            bits.bit_long()?;
+            let shape = SpiralShape::from_code(bits.bit_long()?);
             AlignmentElementKind::FloatingCurveSpiral {
+                shape,
                 radius: bits.bit_double()?,
                 arc_length: bits.bit_double()?,
                 spiral: bits.bit_double()?,
@@ -933,27 +1008,30 @@ fn read_element(bits: &mut Bits, member: Option<usize>, after_type: Option<usize
             }
         }
         (260, Some(14)) => {
-            // The spiral shape, as in the other kinds above (256: clothoid).
-            bits.bit_long()?;
-            AlignmentElementKind::FreeSpiral
+            AlignmentElementKind::FreeSpiral {
+                shape: SpiralShape::from_code(bits.bit_long()?),
+            }
         }
         (260, Some(code @ (10 | 12))) => {
-            bits.bit_long()?;
+            let shape = SpiralShape::from_code(bits.bit_long()?);
             AlignmentElementKind::FreeSpiralBetweenLines {
+                shape,
                 length: bits.bit_double()?,
                 incurve: code == 10,
             }
         }
         (260, Some(8)) => {
-            bits.bit_long()?;
+            let shape = SpiralShape::from_code(bits.bit_long()?);
             AlignmentElementKind::FreeSpiralSpiralLines {
+                shape,
                 spiral_in: bits.bit_double()?,
                 spiral_out: bits.bit_double()?,
             }
         }
         (260, Some(2)) => {
-            bits.bit_long()?;
+            let shape = SpiralShape::from_code(bits.bit_long()?);
             AlignmentElementKind::FloatingSpiralCurveTo {
+                shape,
                 spiral: bits.bit_double()?,
                 radius: bits.bit_double()?,
                 end: point(bits)?,
@@ -961,28 +1039,32 @@ fn read_element(bits: &mut Bits, member: Option<usize>, after_type: Option<usize
         }
         // Civil 3D 2013 writes code 5 where later releases write 4.
         (261, Some(4 | 5)) => {
-            bits.bit_long()?;
+            let shape = SpiralShape::from_code(bits.bit_long()?);
             AlignmentElementKind::FreeSpiralSpiralCurves {
+                shape,
                 ratio: bits.bit_double()?,
             }
         }
         (261, Some(0)) => {
-            bits.bit_long()?;
+            let shape = SpiralShape::from_code(bits.bit_long()?);
             AlignmentElementKind::FreeSpiralLineSpiralCurves {
+                shape,
                 spirals: Some((bits.bit_double()?, bits.bit_double()?)),
                 line: None,
             }
         }
         (261, Some(1)) => {
-            bits.bit_long()?;
+            let shape = SpiralShape::from_code(bits.bit_long()?);
             AlignmentElementKind::FreeSpiralLineSpiralCurves {
+                shape,
                 spirals: None,
                 line: Some(bits.bit_double()?),
             }
         }
         (261, Some(161)) => {
-            bits.bit_long()?;
+            let shape = SpiralShape::from_code(bits.bit_long()?);
             AlignmentElementKind::FloatingSpiralLine {
+                shape,
                 spiral: bits.bit_double()?,
                 line: bits.bit_double()?,
             }
@@ -1011,15 +1093,17 @@ fn read_element(bits: &mut Bits, member: Option<usize>, after_type: Option<usize
             AlignmentElementKind::WideningCompoundReverse { radii }
         }
         (261, Some(162)) => {
-            bits.bit_long()?;
+            let shape = SpiralShape::from_code(bits.bit_long()?);
             AlignmentElementKind::LineSpiralInto {
+                shape,
                 start: point(bits)?,
                 spiral: bits.bit_double()?,
             }
         }
         (266, Some(2)) => {
-            bits.bit_long()?;
+            let shape = SpiralShape::from_code(bits.bit_long()?);
             AlignmentElementKind::FloatingReverseSpiralsThrough {
+                shape,
                 spiral_out: bits.bit_double()?,
                 spiral_in: bits.bit_double()?,
                 through: point(bits)?,
@@ -1027,8 +1111,9 @@ fn read_element(bits: &mut Bits, member: Option<usize>, after_type: Option<usize
             }
         }
         (266, Some(1)) => {
-            bits.bit_long()?;
+            let shape = SpiralShape::from_code(bits.bit_long()?);
             AlignmentElementKind::FloatingSpiralSpiralCurve {
+                shape,
                 spiral_out: bits.bit_double()?,
                 spiral_in: bits.bit_double()?,
                 radius: bits.bit_double()?,
@@ -1147,7 +1232,8 @@ fn read_element(bits: &mut Bits, member: Option<usize>, after_type: Option<usize
     };
     let positive = |v: f64| v.is_finite() && v > 0.0;
     let valid = match &kind {
-        AlignmentElementKind::FloatingLine { length } => positive(*length),
+        AlignmentElementKind::FloatingLine { length }
+        | AlignmentElementKind::FloatingLineOnNext { length } => positive(*length),
         AlignmentElementKind::FloatingArc { radius, length, .. } => {
             positive(*radius) && positive(*length)
         }
@@ -1173,6 +1259,7 @@ fn read_element(bits: &mut Bits, member: Option<usize>, after_type: Option<usize
             spiral_in,
             radius,
             spiral_out,
+            ..
         } => positive(*radius) && *spiral_in >= 0.0 && *spiral_out >= 0.0,
         AlignmentElementKind::FloatingSpiralCurve {
             spiral,
@@ -1191,6 +1278,7 @@ fn read_element(bits: &mut Bits, member: Option<usize>, after_type: Option<usize
             spiral_in,
             radius,
             end,
+            ..
         } => {
             positive(*radius)
                 && *spiral_out >= 0.0
@@ -1226,7 +1314,7 @@ fn read_element(bits: &mut Bits, member: Option<usize>, after_type: Option<usize
 }
 
 /// A long spiral group's TS layout; the reader is left after it.
-fn long_group(bits: &mut Bits, reverse: bool) -> Option<AlignmentElementKind> {
+fn long_group(bits: &mut Bits<'_>, reverse: bool) -> Option<AlignmentElementKind> {
     let from = bits.pos;
     let parsed = (|| {
         bits.bit_long()?;
@@ -1673,12 +1761,60 @@ pub(super) fn geometry_points(elements: &[AlignmentElement]) -> Vec<GeometryPoin
 fn raw_polylines(elements: &[AlignmentElement]) -> Vec<Vec<Vector2>> {
     let mut out = Vec::new();
     for run in chains(elements) {
-        let placed = lines_at_open_circles(&run);
+        let placed = fixed_from_next(lines_at_open_circles(&run));
         let run: Vec<&AlignmentElement> = placed.iter().collect();
         solve_run(&run, &mut out);
     }
     out.retain(|points| points.len() > 1);
     out
+}
+
+/// Elements that float on the next one take their place from where the next
+/// one starts, last first, as fixed lines and arcs.
+fn fixed_from_next(mut run: Vec<AlignmentElement>) -> Vec<AlignmentElement> {
+    for i in (0..run.len().saturating_sub(1)).rev() {
+        let Some((end, h)) = start_of(run.get(i + 1)) else {
+            continue;
+        };
+        let t = direction(h);
+        let fixed = match run[i].kind {
+            AlignmentElementKind::FloatingLineOnNext { length } => Some(AlignmentElementKind::FixedLine {
+                start: end - t * length,
+                end,
+            }),
+            AlignmentElementKind::FloatingArcOnNext { start } => arc_ending_along(start, end, t),
+            _ => None,
+        };
+        if let Some(kind) = fixed {
+            run[i].kind = kind;
+        }
+    }
+    run
+}
+
+/// The arc from `start` to `end` that arrives along `t`.
+fn arc_ending_along(start: Vector2, end: Vector2, t: Vector2) -> Option<AlignmentElementKind> {
+    let n = Vector2::new(-t.y, t.x);
+    let d = end - start;
+    let across = 2.0 * n.dot(&d);
+    if across.abs() < 1e-12 {
+        return None;
+    }
+    let center = end + n * (-d.dot(&d) / across);
+    let radius = center.distance(&end);
+    let a0 = (start.y - center.y).atan2(start.x - center.x);
+    let a1 = (end.y - center.y).atan2(end.x - center.x);
+    let sweep = if cross(end - center, t) > 0.0 {
+        (a1 - a0).rem_euclid(TAU)
+    } else {
+        -(a0 - a1).rem_euclid(TAU)
+    };
+    let am = a0 + sweep / 2.0;
+    Some(AlignmentElementKind::FixedArc {
+        start,
+        mid: center + Vector2::new(am.cos(), am.sin()) * radius,
+        end,
+    })
 }
 
 /// Solve one chain of elements. Where an element cannot be solved exactly
@@ -1784,7 +1920,7 @@ fn solve_run(run: &[&AlignmentElement], out: &mut Vec<Vec<Vector2>>) {
             } => {
                 attach(&mut points, &mut pending, &mut state);
                 let k = curvature(*radius, *clockwise);
-                state.map(|s| spiral(s, k, false, *length, *shape))
+                state.filter(|_| shape.solved()).map(|s| spiral(s, k, false, *length, *shape))
             }
             AlignmentElementKind::SpiralIn {
                 start,
@@ -1800,7 +1936,7 @@ fn solve_run(run: &[&AlignmentElement], out: &mut Vec<Vec<Vector2>>) {
                     heading: heading(*d),
                     curvature: 0.0,
                 };
-                Some(spiral(begin, curvature(*radius, *clockwise), true, *length, *shape))
+                shape.solved().then(|| spiral(begin, curvature(*radius, *clockwise), true, *length, *shape))
             }
             AlignmentElementKind::FixedArc { start, mid, end } => {
                 close(&mut points, &mut pending, *start);
@@ -1829,7 +1965,7 @@ fn solve_run(run: &[&AlignmentElement], out: &mut Vec<Vec<Vector2>>) {
                         Some(AlignmentElementKind::FixedArc { start: a2, mid: m2, end: e2 }) => {
                             let parts = |k1: f64, k2: f64, value: f64| -> Option<Vec<(f64, f64, f64)>> {
                                 Some(match group {
-                                    AlignmentElementKind::FreeSpiralSpiralCurves { ratio } => {
+                                    AlignmentElementKind::FreeSpiralSpiralCurves { ratio, .. } => {
                                         let a2 = value / ratio;
                                         vec![(k1, 0.0, value * value * k1.abs()), (0.0, k2, a2 * a2 * k2.abs())]
                                     }
@@ -1873,12 +2009,14 @@ fn solve_run(run: &[&AlignmentElement], out: &mut Vec<Vec<Vector2>>) {
                                 spiral_in,
                                 radius,
                                 end: to,
+                                ..
                             } => reverse_from_circle((*start, *mid, *end), *spiral_out, *spiral_in, Some(*radius), *to, *to),
                             AlignmentElementKind::FloatingReverseSpiralsThrough {
                                 spiral_out,
                                 spiral_in,
                                 through,
                                 end: to,
+                                ..
                             } => reverse_from_circle((*start, *mid, *end), *spiral_out, *spiral_in, None, *through, *to),
                             _ => None,
                         };
@@ -1931,6 +2069,7 @@ fn solve_run(run: &[&AlignmentElement], out: &mut Vec<Vec<Vector2>>) {
                 spiral_in,
                 radius,
                 spiral_out,
+                ..
             } => fitted_curve(
                 &mut points,
                 &mut pending,
@@ -1945,6 +2084,7 @@ fn solve_run(run: &[&AlignmentElement], out: &mut Vec<Vec<Vector2>>) {
                 radius,
                 arc_length,
                 clockwise,
+                ..
             } => {
                 attach(&mut points, &mut pending, &mut state);
                 let k = curvature(*radius, *clockwise);
@@ -1958,7 +2098,7 @@ fn solve_run(run: &[&AlignmentElement], out: &mut Vec<Vec<Vector2>>) {
                     })
                     .map(|(q, _, end)| (q, end))
             }
-            AlignmentElementKind::FreeSpiral => {
+            AlignmentElementKind::FreeSpiral { .. } => {
                 attach(&mut points, &mut pending, &mut state);
                 state.zip(next.and_then(line_carrier)).and_then(|(s, (b, v))| {
                     if s.curvature.abs() < 1e-12 {
@@ -2000,25 +2140,25 @@ fn solve_run(run: &[&AlignmentElement], out: &mut Vec<Vec<Vector2>>) {
                     _ => None,
                 }
             }
-            AlignmentElementKind::FreeSpiralBetweenLines { length, incurve } => {
+            AlignmentElementKind::FreeSpiralBetweenLines { length, incurve, .. } => {
                 slide_between_lines(&mut points, &mut pending, next, |turn| {
                     let k = 2.0 * turn / length;
                     vec![if *incurve { (0.0, k, *length) } else { (k, 0.0, *length) }]
                 })
             }
-            AlignmentElementKind::FreeSpiralSpiralLines { spiral_in, spiral_out } => {
+            AlignmentElementKind::FreeSpiralSpiralLines { spiral_in, spiral_out, .. } => {
                 slide_between_lines(&mut points, &mut pending, next, |turn| {
                     let k = 2.0 * turn / (spiral_in + spiral_out);
                     vec![(0.0, k, *spiral_in), (k, 0.0, *spiral_out)]
                 })
             }
-            AlignmentElementKind::FloatingSpiralCurveTo { spiral, radius, end } => line_from(&pending, state)
+            AlignmentElementKind::FloatingSpiralCurveTo { spiral, radius, end, .. } => line_from(&pending, state)
                 .and_then(|(p, u)| spiral_curve_to(p, u, *spiral, *radius, *end))
                 .map(|(start, q, end)| {
                     close(&mut points, &mut pending, start);
                     (q, end)
                 }),
-            AlignmentElementKind::FloatingSpiralLine { spiral, line } => {
+            AlignmentElementKind::FloatingSpiralLine { spiral, line, .. } => {
                 attach(&mut points, &mut pending, &mut state);
                 state.map(|s| pieces(s, &[(s.curvature, 0.0, *spiral), (0.0, 0.0, *line)]))
             }
@@ -2029,6 +2169,7 @@ fn solve_run(run: &[&AlignmentElement], out: &mut Vec<Vec<Vector2>>) {
                 length,
                 end_radius,
                 clockwise,
+                ..
             } => {
                 close(&mut points, &mut pending, *start);
                 let (k0, k1) = (curvature(*start_radius, *clockwise), curvature(*end_radius, *clockwise));
@@ -2051,7 +2192,7 @@ fn solve_run(run: &[&AlignmentElement], out: &mut Vec<Vec<Vector2>>) {
                 } else {
                     0.0
                 };
-                state.map(|s| {
+                state.filter(|_| shape.solved()).map(|s| {
                     if s.curvature.abs() < 1e-12 {
                         spiral(s, k1, true, *length, *shape)
                     } else if k1 == 0.0 {
@@ -2136,7 +2277,7 @@ fn solve_run(run: &[&AlignmentElement], out: &mut Vec<Vec<Vector2>>) {
                     Some(pieces(begin, &parts(c1.max(0.0), c2.max(0.0))))
                 })
             }
-            AlignmentElementKind::LineSpiralInto { start, spiral } => {
+            AlignmentElementKind::LineSpiralInto { start, spiral, .. } => {
                 // The line meets the curve shifted out by the spiral's
                 // offset; the spiral starts its tangent offset before that.
                 let circle = open_circle(next.as_ref()).or_else(|| match next.map(|n| &n.kind) {
@@ -2183,6 +2324,7 @@ fn solve_run(run: &[&AlignmentElement], out: &mut Vec<Vec<Vector2>>) {
                 offset,
                 from,
                 to,
+                ..
             } => parallel_spiral(*point, *d, *start_radius, *length, *end_radius, *clockwise, *offset, (*from, *to))
                 .map(|(q, end)| {
                     close(&mut points, &mut pending, q[0]);
@@ -2235,14 +2377,19 @@ fn solve_run(run: &[&AlignmentElement], out: &mut Vec<Vec<Vector2>>) {
                     })
                 })
             }
+            // Elements floating on the next one are placed before the walk
+            // when the next one carries its start; otherwise unsolved.
             AlignmentElementKind::FloatingReverseSpiralsThrough { .. }
             | AlignmentElementKind::FloatingLineTo { .. }
-            | AlignmentElementKind::FloatingLineFrom { .. } => None,
+            | AlignmentElementKind::FloatingLineFrom { .. }
+            | AlignmentElementKind::FloatingLineOnNext { .. }
+            | AlignmentElementKind::FloatingArcOnNext { .. } => None,
             AlignmentElementKind::FloatingSpiralSpiralCurve {
                 spiral_out,
                 spiral_in,
                 radius,
                 end,
+                ..
             } => {
                 attach(&mut points, &mut pending, &mut state);
                 state.and_then(|s| {
@@ -2434,10 +2581,10 @@ pub(super) fn reverse_curve_leave(
     const STEPS: usize = 2048;
     let mut previous = miss(1e-9)?;
     for i in 1..=STEPS {
-        let sweep = std::f64::consts::TAU * i as f64 / STEPS as f64;
+        let sweep = TAU * i as f64 / STEPS as f64;
         let current = miss(sweep)?;
         if previous * current <= 0.0 {
-            let (mut lo, mut hi) = (sweep - std::f64::consts::TAU / STEPS as f64, sweep);
+            let (mut lo, mut hi) = (sweep - TAU / STEPS as f64, sweep);
             for _ in 0..80 {
                 let mid = 0.5 * (lo + hi);
                 if miss(lo)? * miss(mid)? <= 0.0 {
@@ -2582,11 +2729,11 @@ fn offset_spiral(s: State, k: f64, inward: bool, length: f64, shape: SpiralShape
         let from = mirrored[0];
         // Direction of travel at the curved end, leaving towards x = 0:
         // back along the mirrored curve's tangent there.
-        let leave = std::f64::consts::PI - end_angle;
+        let leave = PI - end_angle;
         let points = place(mirrored, s.point, from, s.heading - leave);
         let end = State {
             point: *points.last().unwrap(),
-            heading: s.heading - leave + std::f64::consts::PI,
+            heading: s.heading - leave + PI,
             curvature: 0.0,
         };
         made(&points, Piece::Spiral, 0.0);
@@ -2817,6 +2964,7 @@ fn curve_spiral_to_next(
         arc_length,
         spiral,
         clockwise,
+        ..
     } = &element.kind
     else {
         return None;
@@ -2987,7 +3135,29 @@ fn reverse_curves(
     best.map(|(_, solved)| solved)
 }
 
-/// Start station: read from section 2 (see [`section2`]).
+/// Where an alignment's reference point lies and its station: the element
+/// holding it (by id), the fraction of that element's length before it and
+/// the station it carries. Measured (acadrust#1347): an alignment whose
+/// reference point was not moved keeps element 1, fraction 0 and station 0;
+/// one moved to 64 along its 128-long fixed line (id 1) with station 1000
+/// keeps 1, 0.5 and 1000, and Civil 3D gives it a start station of
+/// `1000 - 0.5 * 128` less the length walked before that element. Seen on
+/// lines only: on an arc or a spiral the fraction is not checked.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct AlignmentReference {
+    pub element: i32,
+    pub fraction: f64,
+    pub station: f64,
+}
+
+pub(super) fn reference(data: &[u8], start: usize, end: usize) -> Option<AlignmentReference> {
+    section2(data, start, end).map(|s| s.reference)
+}
+
+/// The reference point's station: read from section 2 (see [`section2`]).
+/// It is the start's only while the reference point sits where the walk
+/// starts (see [`AlignmentReference`]).
 pub(super) fn start_station(data: &[u8], start: usize, end: usize) -> f64 {
     if let Some(s) = section2(data, start, end) {
         return s.start_station;
@@ -3203,11 +3373,11 @@ pub(super) fn equations_and_speeds(
     end: usize,
     first: f64,
     last: f64,
-) -> (Vec<StationEquation>, Vec<DesignSpeed>) {
-    post_cache_starts(data, start, end)
-        .and_then(|at| at.into_iter().find_map(|pos| post_cache_at(data, pos, end, first, last, true)))
+) -> Option<(Vec<StationEquation>, Vec<DesignSpeed>)> {
+    post_cache_starts(data, start, end)?
+        .into_iter()
+        .find_map(|pos| post_cache_at(data, pos, end, first, last, true))
         .map(|(equations, speeds, _)| (equations, speeds))
-    .unwrap_or_default()
 }
 
 /// The station equations and design speeds read at `pos`, and the bit
@@ -3338,7 +3508,7 @@ pub(super) const MANUAL_STATION: i32 = 10;
 pub(super) const MANUAL_SETTINGS: (usize, &str) = (582, "00418000002070000004300000010c0000004300000060c00000083000028408cb5781daf15c4a8408cb5781daf15c48070c000001c30000000000000000000c000000000000005300");
 
 /// Whether the next bits are `run` (`(length, hex digits)`), read past it.
-pub(super) fn bits_are(bits: &mut Bits, run: (usize, &str)) -> Option<bool> {
+pub(super) fn bits_are(bits: &mut Bits<'_>, run: (usize, &str)) -> Option<bool> {
     let mut same = true;
     for i in 0..run.0 {
         let digit = run.1.as_bytes().get(i / 4).and_then(|c| (*c as char).to_digit(16))?;
@@ -3352,8 +3522,8 @@ pub(super) fn bits_are(bits: &mut Bits, run: (usize, &str)) -> Option<bool> {
 /// but a manual station's, one unit per critical station and per cross
 /// segment with a slope each, the standard lane table. `None` for any
 /// other block.
-fn plain_superelevation(bits: &mut Bits) -> Option<Vec<SuperelevationCurveData>> {
-    let node = |bits: &mut Bits| -> Option<i16> {
+fn plain_superelevation(bits: &mut Bits<'_>) -> Option<Vec<SuperelevationCurveData>> {
+    let node = |bits: &mut Bits<'_>| -> Option<i16> {
         let v = [bits.bit_long()?, bits.bit_long()?, bits.bit_long()?, bits.bit_long()?];
         (v[0] == v[2] && v[1] == -1 && v[3] == -1).then_some(())?;
         i16::try_from(v[0]).ok()
@@ -3386,7 +3556,7 @@ fn plain_superelevation(bits: &mut Bits) -> Option<Vec<SuperelevationCurveData>>
         (0..=1000).contains(&k).then_some(())?;
         let mut stations = Vec::new();
         for _ in 0..k {
-            let fields = |bits: &mut Bits| -> Option<(i32, f64, bool)> {
+            let fields = |bits: &mut Bits<'_>| -> Option<(i32, f64, bool)> {
                 let kind = bits.bit_long()?;
                 let offset = bits.bit_double()?;
                 let region = bits.bit_double()?;
@@ -3417,7 +3587,7 @@ fn plain_superelevation(bits: &mut Bits) -> Option<Vec<SuperelevationCurveData>>
         }
     }
     for (i, s) in SUPERELEVATION_SEGMENTS.iter().enumerate() {
-        let tail = |bits: &mut Bits| -> Option<()> {
+        let tail = |bits: &mut Bits<'_>| -> Option<()> {
             (bits.bit_long()? == 0 && bits.bit_long()? == 0 && bits.bit_double()? == 0.5 && bits.bit_double()? == 1.0).then_some(())?;
             (!bits.bit()? && bits.bit_long()? == -1 && bits.bit()? && !bits.bit()? && bits.bit_long()? == -1).then_some(())
         };
@@ -3547,8 +3717,8 @@ fn real_superelevation_curves(data: &[u8], start: usize, end: usize, first: f64,
 /// these records' type stays undecoded — see [`typed_at`].
 /// `hint` carries the settings length of the previous curve,
 /// which the search tries first.
-fn real_superelevation(bits: &mut Bits, hint: Option<usize>) -> Option<Vec<SuperelevationCurveData>> {
-    let node = |bits: &mut Bits| -> Option<i16> {
+fn real_superelevation(bits: &mut Bits<'_>, hint: Option<usize>) -> Option<Vec<SuperelevationCurveData>> {
+    let node = |bits: &mut Bits<'_>| -> Option<i16> {
         let v = [bits.bit_long()?, bits.bit_long()?, bits.bit_long()?, bits.bit_long()?];
         (v[0] == v[2] && v[1] == -1 && v[3] == -1).then_some(())?;
         i16::try_from(v[0]).ok()
@@ -3599,7 +3769,7 @@ fn real_superelevation(bits: &mut Bits, hint: Option<usize>) -> Option<Vec<Super
 /// [`REAL_SETTINGS_MAX_BITS`] bound (no settings at all and the previous
 /// curve's length first), the first that the entire station list parses
 /// under.
-fn real_curve(bits: &mut Bits, element: i16, hint: Option<usize>) -> Option<(SuperelevationCurveData, usize)> {
+fn real_curve(bits: &mut Bits<'_>, element: i16, hint: Option<usize>) -> Option<(SuperelevationCurveData, usize)> {
     let at = bits.pos;
     let candidates = hint.into_iter().chain([0]).chain((REAL_SETTINGS_MIN_BITS..=REAL_SETTINGS_MAX_BITS).filter(|candidate| Some(*candidate) != hint));
     for settings in candidates {
@@ -3615,7 +3785,7 @@ fn real_curve(bits: &mut Bits, element: i16, hint: Option<usize>) -> Option<(Sup
 /// The stations under one candidate settings length: the template run is
 /// skipped unread, then the 10-bit tail and the station list, whose `BL
 /// 0` the sample shows only in some curves (see [`real_superelevation`]).
-fn real_curve_of_settings(bits: &mut Bits, element: i16, settings: usize) -> Option<SuperelevationCurveData> {
+fn real_curve_of_settings(bits: &mut Bits<'_>, element: i16, settings: usize) -> Option<SuperelevationCurveData> {
     bits.skip(settings)?;
     bits.skip(10)?;
     let at = bits.pos;
@@ -3630,7 +3800,7 @@ fn real_curve_of_settings(bits: &mut Bits, element: i16, settings: usize) -> Opt
 }
 
 /// The station list of one curve: `BL [0], BL v, v x station`.
-fn real_stations(bits: &mut Bits, element: i16, with_zero: bool) -> Option<SuperelevationCurveData> {
+fn real_stations(bits: &mut Bits<'_>, element: i16, with_zero: bool) -> Option<SuperelevationCurveData> {
     if with_zero {
         (bits.bit_long()? == 0).then_some(())?;
     }
@@ -3645,7 +3815,7 @@ fn real_stations(bits: &mut Bits, element: i16, with_zero: bool) -> Option<Super
 
 /// One critical station and its cross segments (see
 /// [`real_superelevation`]).
-fn real_station(bits: &mut Bits, element: i16) -> Option<CriticalStationData> {
+fn real_station(bits: &mut Bits<'_>, element: i16) -> Option<CriticalStationData> {
     (bits.bit_long()? == 3).then_some(())?;
     let kind = bits.bit_long()?;
     (1..=10).contains(&kind).then_some(())?;
@@ -3653,7 +3823,7 @@ fn real_station(bits: &mut Bits, element: i16) -> Option<CriticalStationData> {
     offset.is_finite().then_some(())?;
     let region = bits.bit_double()?;
     ((region == 0.0 || region == 1.0) && !bits.bit()?).then_some(())?;
-    let node = |bits: &mut Bits| -> Option<()> {
+    let node = |bits: &mut Bits<'_>| -> Option<()> {
         let v = [bits.bit_long()?, bits.bit_long()?, bits.bit_long()?, bits.bit_long()?];
         (v[0] == v[2] && v[1] == -1 && v[3] == -1 && v[0] == i32::from(element)).then_some(())
     };
@@ -3711,25 +3881,37 @@ impl AlignmentType {
 
 /// The type after the equations and speeds read at `pos` (see
 /// [`post_cache_at`]): `BD, BL superelevation (0 none, 1 a block, see
-/// [`superelevation`]), BL m, m x BD element id, BL type`, confirmed by
-/// what follows it.
+/// [`superelevation`]), BL type`, confirmed by what follows it. With a
+/// block the type follows the block's element-id list (`BL m, m x BD`),
+/// which accompanies curves only (a lanes-only block is followed by the
+/// type directly). The writer records an empty list (`BL 0`) without a
+/// block; a `BL 0` before the type is that empty list, never a type.
 fn typed_at(data: &[u8], pos: usize, end: usize, first: f64, last: f64, empty: bool) -> Option<(AlignmentType, usize)> {
     let (_, _, pos) = post_cache_at(data, pos, end, first, last, empty)?;
     let mut bits = Bits::new(data, pos, end);
     bits.bit_double()?;
-    match bits.bit_long()? {
-        0 => {}
-        1 => superelevation(&mut bits)?,
+    let code = match bits.bit_long()? {
+        0 => {
+            let word = bits.bit_long()?;
+            if word == 0 { bits.bit_long()? } else { word }
+        }
+        1 => {
+            let curves = superelevation(&mut bits)?;
+            // The block's element-id list, only with curves (a lanes-only
+            // block is followed by the type directly).
+            if curves > 0 {
+                let m = bits.bit_long()?;
+                if !(0..=10_000).contains(&m) {
+                    return None;
+                }
+                for _ in 0..m {
+                    bits.bit_double()?;
+                }
+            }
+            bits.bit_long()?
+        }
         _ => return None,
-    }
-    let m = bits.bit_long()?;
-    if !(0..=10_000).contains(&m) {
-        return None;
-    }
-    for _ in 0..m {
-        bits.bit_double()?;
-    }
-    let code = bits.bit_long()?;
+    };
     let kind = AlignmentType::from_code(code);
     let after = bits.pos;
     // What follows the type confirms it: a centerline's `BL 2, 2, 2`,
@@ -3754,14 +3936,14 @@ fn typed_at(data: &[u8], pos: usize, end: usize, first: f64, last: f64, empty: b
 
 /// A superelevation node's head: `BL id, BL other, BL id, BL other` (the
 /// element id of the curve it belongs to and a second id, -1 when unset).
-fn superelevation_node(bits: &mut Bits) -> Option<()> {
+fn superelevation_node(bits: &mut Bits<'_>) -> Option<()> {
     let ids = [bits.bit_long()?, bits.bit_long()?];
     (bits.bit_long()? == ids[0] && bits.bit_long()? == ids[1]).then_some(())
 }
 
 /// The fields of a critical station or lane after its `BL 3`: `BL value
 /// kind, BD station from the curve start, BD, B`.
-fn superelevation_station(bits: &mut Bits) -> Option<()> {
+fn superelevation_station(bits: &mut Bits<'_>) -> Option<()> {
     bits.bit_long()?;
     bits.bit_double()?;
     bits.bit_double()?;
@@ -3771,7 +3953,7 @@ fn superelevation_station(bits: &mut Bits) -> Option<()> {
 /// One entry of the lane table at the end of a superelevation block:
 /// `BL kind`, `[kind 0: BD]`, `fields` BLs, `BL 0, BL 0, BD, BD, B, BL,
 /// B, B, BL`.
-fn superelevation_entry(bits: &mut Bits, fields: usize) -> Option<()> {
+fn superelevation_entry(bits: &mut Bits<'_>, fields: usize) -> Option<()> {
     if bits.bit_long()? == 0 {
         bits.bit_double()?;
     }
@@ -3788,8 +3970,8 @@ fn superelevation_entry(bits: &mut Bits, fields: usize) -> Option<()> {
     bits.bit_long().map(|_| ())
 }
 
-/// An alignment's superelevation, read after its `BL 1`:
-///
+/// An alignment's superelevation, read after its `BL 1`, returning its
+/// curve count (0 for a lanes-only block):
 /// ```text
 /// B, BL k (curves), B, [k = 0: 1 bit],
 /// k x { node, BL 0, B, [last: BL], B }
@@ -3817,7 +3999,7 @@ fn superelevation_entry(bits: &mut Bits, fields: usize) -> Option<()> {
 /// after it).
 // ponytail: the 582-bit settings, the 10 bits after them and the 4 lane
 // groups are the same in every sample.
-fn superelevation(bits: &mut Bits) -> Option<()> {
+fn superelevation(bits: &mut Bits<'_>) -> Option<i32> {
     bits.bit()?;
     let curves = bits.bit_long()?;
     (0..=1000).contains(&curves).then_some(())?;
@@ -3892,7 +4074,7 @@ fn superelevation(bits: &mut Bits) -> Option<()> {
             bits.bit_long()?;
         }
     }
-    Some(())
+    Some(curves)
 }
 
 pub(super) fn alignment_type(data: &[u8], start: usize, end: usize, first: f64, last: f64) -> Option<(AlignmentType, usize)> {
@@ -3913,11 +4095,29 @@ pub struct OffsetRegion {
     /// The stretch's own station range.
     pub start: f64,
     pub end: f64,
-    /// 2 at the nominal offset, 1 for a widening.
+    /// 2 at the nominal offset, 1 for a widening, 8 for a widening made
+    /// automatically around a curve of the parent.
     pub kind: i32,
     /// Element ids as made (not renumbered later).
     pub first_element: i32,
     pub last_element: i32,
+    /// The settings of an automatic curve widening (kind 8).
+    pub curve_widening: Option<CurveWidening>,
+}
+
+/// An automatic widening around one curve of the parent.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct CurveWidening {
+    /// The width added to the nominal offset.
+    pub width: f64,
+    /// Entry and exit transition lengths.
+    pub entry: f64,
+    pub exit: f64,
+    /// Element id of the parent's curve.
+    pub curve: i32,
+    /// Where curves are widened: 1 inside only, 2 outside only, 3 both.
+    pub sides: i32,
 }
 
 /// A widening transition: `kind` 1 linear, 2 curve-line-curve,
@@ -3960,16 +4160,32 @@ pub struct OffsetParameters {
 }
 
 /// `BD offset, BD parent from, BD parent to, BD from, BD to, BL kind,
-/// BL first element, BL last element, BL 0 x 5, BL 3`.
-fn offset_region(bits: &mut Bits) -> Option<OffsetRegion> {
+/// BL first element, BL last element`, then `BL 0 x 5, BL 3`, or for an
+/// automatic curve widening (kind 8) `BD width, BD entry length, BD exit
+/// length, BL parent curve element, BL 0, BL sides (1 inside, 2 outside,
+/// 3 both)`. Proved on Civil 3D 2026's `AddAutoWidenings` with
+/// differing widths, lengths, sides and per-curve values (#1417).
+fn offset_region(bits: &mut Bits<'_>) -> Option<OffsetRegion> {
     let mut v = [0.0; 5];
     for x in &mut v {
         *x = bits.bit_double().filter(|v| v.is_finite())?;
     }
     let (kind, first_element, last_element) = (bits.bit_long()?, bits.bit_long()?, bits.bit_long()?);
-    for want in [0, 0, 0, 0, 0, 3] {
-        (bits.bit_long()? == want).then_some(())?;
-    }
+    let curve_widening = if kind == 8 {
+        let mut d = [0.0; 3];
+        for x in &mut d {
+            *x = bits.bit_double().filter(|v| v.is_finite())?;
+        }
+        let curve = bits.bit_long()?;
+        (bits.bit_long()? == 0).then_some(())?;
+        let sides = bits.bit_long().filter(|s| (1..=3).contains(s))?;
+        Some(CurveWidening { width: d[0], entry: d[1], exit: d[2], curve, sides })
+    } else {
+        for want in [0, 0, 0, 0, 0, 3] {
+            (bits.bit_long()? == want).then_some(())?;
+        }
+        None
+    };
     Some(OffsetRegion {
         offset: v[0],
         parent_start: v[1],
@@ -3979,10 +4195,11 @@ fn offset_region(bits: &mut Bits) -> Option<OffsetRegion> {
         kind,
         first_element,
         last_element,
+        curve_widening,
     })
 }
 
-fn guid(bits: &mut Bits) -> Option<[u8; 16]> {
+fn guid(bits: &mut Bits<'_>) -> Option<[u8; 16]> {
     let mut g = [0u8; 16];
     for b in &mut g {
         *b = bits.raw_short_byte()?;
@@ -4113,7 +4330,7 @@ pub(super) fn masked_ranges(data: &[u8], start: usize, end: usize, first: f64, l
             return None;
         }
         let mut out = Vec::with_capacity(n);
-        let station = |bits: &mut Bits| -> Option<f64> { bits.bit_double().filter(|v| fits(*v)) };
+        let station = |bits: &mut Bits<'_>| -> Option<f64> { bits.bit_double().filter(|v| fits(*v)) };
         for _ in 0..n {
             let from = station(&mut bits)?;
             let to = station(&mut bits)?;
@@ -4182,7 +4399,7 @@ fn end_of(state: State, parts: &[(f64, f64, f64)]) -> State {
 }
 
 /// Points of an offset alignment's spiral and its end state.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "one argument per parameter of the geometry it computes")]
 fn parallel_spiral(
     point: Vector2,
     d: Vector2,
@@ -4516,11 +4733,11 @@ fn between_circles(
     let seeds: Vec<(f64, f64)> = (-12..=12)
         .flat_map(|i| values.iter().map(move |v| (end_angle + 0.1 * f64::from(i), *v)))
         .collect();
-    newton2(residual, &seeds)
+    let (angle, value) = newton2(residual, &seeds)
         .into_iter()
         .filter(|(angle, value)| parts(k1, k2, *value).is_some_and(|p| p.iter().all(|x| x.2 >= -1e-9)) && angle.is_finite())
-        .min_by(|a, b| normalize(a.0 - end_angle).abs().total_cmp(&normalize(b.0 - end_angle).abs()))
-        .and_then(|(angle, value)| lay(angle, value))
+        .min_by(|a, b| normalize(a.0 - end_angle).abs().total_cmp(&normalize(b.0 - end_angle).abs()))?;
+    lay(angle, value)
 }
 
 /// Spiral out of a fixed arc and a reverse spiral into a curve through
@@ -4610,6 +4827,49 @@ pub(super) fn superelevation_view(strings: &[String], refs: &[(u64, u8)]) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fmt::Write as _;
+
+
+    #[test]
+    fn reads_and_places_elements_floating_on_the_next_one() {
+        // A10-FLOAT-NEXT (hakanaktt/acadrust#1052): a fixed line, an arc
+        // floating on it (constraint 9) and a line floating on the arc
+        // (constraint 6); the record's raw data, list from bit 2973.
+        const RECORD_HEX: &str = concat!(
+            "be40c09c31ea38013801000003000000a400000024000000cdcccccc0cd4c1406666666666409d400000000000000000",
+            "00000000000000000000000000000000000000000000f03f000000000000f03f00000000000000000000000000000000",
+            "9a9999999999c93f000000000000f03f000000000000000041006500630063004400620041006c00690067006e006d00",
+            "65006e0074002000280041006500630063004c0061006e00640031003300300029000000840000000600000005000000",
+            "0000000000d4c1400000000000409d400000000000000000000000000034c2400000000000409d400000000000000000",
+            "000000000034c2400000000000409f4000000000000000000000000000d4c1400000000000409f400000000000000000",
+            "0000000000d4c1400000000000409d4000000000000000000800000015000000ab400010eaa12a0a84022f81082a0240",
+            "880005a045c343baa827cec1f2800000000000000000000000000000002407480d03881a060080800020490140a00000",
+            "00000f4c1400000000000409f40000000000034c2400000000000409f40008040001020000000000000f0bf000000000",
+            "0003c2fd010000000000003c2fd0920481a020000000001a982800000000000813c80008080002044190390200000000",
+            "000014102aa4060000000000001650240d000000000000001000000000000000840405024090290317c0888208032803",
+            "1803180248036803800208036003480338037003680328037003a004a23080100033003600378030803a003480370033",
+            "8010003600348037003280100030803700320010003080100033003600378030803a0034803700338010003080390031",
+            "80100030803a003a003080318034003280320010003a00378010003a00340032801000328037003a0034803a003c8010",
+            "00308033003a003280390010003a0034003280368021c8200620060005a008c0098009e008200a8005a009c008a00b00",
+            "0a8015555554b80d5110405270c65270c640524b4c50",
+        );
+        let data: Vec<u8> = (0..RECORD_HEX.len() / 2)
+            .map(|i| u8::from_str_radix(&RECORD_HEX[i * 2..i * 2 + 2], 16).unwrap())
+            .collect();
+        let elements = element_list_at(&data, 2973, data.len() * 8).expect("the list reads");
+        assert_eq!(elements.len(), 3);
+        assert_eq!(elements[1].kind, AlignmentElementKind::FloatingArcOnNext { start: Vector2::new(9128.0, 1936.0) });
+        assert_eq!(elements[2].kind, AlignmentElementKind::FloatingLineOnNext { length: 64.0 });
+        let runs = raw_polylines(&elements);
+        assert_eq!(runs.len(), 1);
+        let run = &runs[0];
+        let near = |a: Vector2, b: Vector2| a.distance(&b) < 1e-6;
+        assert!(near(run[0], Vector2::new(9128.0, 1872.0)), "{:?}", run[0]);
+        assert!(near(*run.last().unwrap(), Vector2::new(9320.0, 2000.0)));
+        // The arc's points keep radius 64 about (9192, 1936).
+        let center = Vector2::new(9192.0, 1936.0);
+        assert!(run.iter().any(|p| (p.distance(&center) - 64.0).abs() < 1e-6 && p.x > 9130.0 && p.x < 9190.0));
+    }
 
     #[test]
     fn reads_the_best_fit_arc_in_a_recorded_alignment() {
@@ -4807,7 +5067,7 @@ mod tests {
         let bl = |v: i32| match v {
             0 => "10".to_string(),
             -1 => format!("00{}", "1".repeat(32)),
-            v => format!("01{:08b}", v),
+            _ => format!("01{:08b}", v),
         };
         let node = format!("{}{}{}{}", bl(2), bl(-1), bl(2), bl(-1));
         let bd50 = format!("00{}", 50.0f64.to_le_bytes().iter().map(|b| format!("{b:08b}")).collect::<String>());
@@ -4829,7 +5089,41 @@ mod tests {
         let s: Vec<u8> = s.bytes().filter(|b| *b == b'0' || *b == b'1').collect();
         let data: Vec<u8> = s.chunks(8).map(|c| c.iter().enumerate().fold(0u8, |a, (i, b)| a | ((b - b'0') << (7 - i)))).collect();
         let mut bits = Bits::new(&data, 0, s.len());
-        assert_eq!(superelevation(&mut bits), Some(()));
+        assert_eq!(superelevation(&mut bits), Some(1));
+        assert_eq!(bits.pos, s.len());
+    }
+
+    #[test]
+    fn reads_an_automatic_curve_widening_region() {
+        // Civil 3D 2026's AddAutoWidenings, curve 9 widened on its inside
+        // only by 1.2 m with 12 m in and 21 m out, then the nominal region
+        // after it (#1417).
+        let bl = |v: i32| match v {
+            0 => "10".to_string(),
+            _ => format!("01{:08b}", v),
+        };
+        let bd = |v: f64| format!("00{}", v.to_le_bytes().iter().map(|b| format!("{b:08b}")).collect::<String>());
+        let head = |values: [f64; 5], kind: i32, element: i32| {
+            format!("{}{}{}{}", values.map(bd).concat(), bl(kind), bl(element), bl(element))
+        };
+        let s = [
+            head([-4.7, 339.85, 385.51, 342.54, 384.62], 8, 30),
+            [bd(1.2), bd(12.0), bd(21.0), bl(9), bl(0), bl(1)].concat(),
+            head([-3.5, 415.51, 735.99, 414.62, 735.99], 2, 31),
+            [0, 0, 0, 0, 0, 3].map(bl).concat(),
+        ]
+        .concat();
+        let s: Vec<u8> = s.bytes().collect();
+        let data: Vec<u8> = s.chunks(8).map(|c| c.iter().enumerate().fold(0u8, |a, (i, b)| a | ((b - b'0') << (7 - i)))).collect();
+        let mut bits = Bits::new(&data, 0, s.len());
+        let widened = offset_region(&mut bits).expect("the widening reads");
+        assert_eq!((widened.kind, widened.offset, widened.parent_start), (8, -4.7, 339.85));
+        assert_eq!(
+            widened.curve_widening,
+            Some(CurveWidening { width: 1.2, entry: 12.0, exit: 21.0, curve: 9, sides: 1 })
+        );
+        let nominal = offset_region(&mut bits).expect("the region after it reads");
+        assert_eq!((nominal.kind, nominal.offset, nominal.curve_widening), (2, -3.5, None));
         assert_eq!(bits.pos, s.len());
     }
 
@@ -4840,7 +5134,7 @@ mod tests {
         let bl = |v: i32| match v {
             0 => "10".to_string(),
             -1 => format!("00{}", "1".repeat(32)),
-            v => format!("01{:08b}", v),
+            _ => format!("01{:08b}", v),
         };
         let bd = |v: f64| format!("00{}", v.to_le_bytes().iter().map(|b| format!("{b:08b}")).collect::<String>());
         let entry = |kind: i32, fields: &[i32]| {
@@ -4866,8 +5160,60 @@ mod tests {
         let s: Vec<u8> = s.bytes().filter(|b| *b == b'0' || *b == b'1').collect();
         let data: Vec<u8> = s.chunks(8).map(|c| c.iter().enumerate().fold(0u8, |a, (i, b)| a | ((b - b'0') << (7 - i)))).collect();
         let mut bits = Bits::new(&data, 0, s.len());
-        assert_eq!(superelevation(&mut bits), Some(()));
+        assert_eq!(superelevation(&mut bits), Some(0));
         assert_eq!(bits.pos, s.len());
+    }
+
+    #[test]
+    fn reads_the_type_after_a_lanes_only_block_and_after_the_writers_empty_list() {
+        // The application's lanes-only superelevation block (Align-2's
+        // shape) is followed by the type directly: the block's element-id
+        // list only accompanies curves. The writer's records put an empty
+        // list (`BL 0`) after a `BL 0` selector instead; a `BL 0` before
+        // the type is that list, never a type.
+        let bl = |v: i32| match v {
+            0 => "10".to_string(),
+            -1 => format!("00{}", "1".repeat(32)),
+            _ => format!("01{:08b}", v),
+        };
+        let bd64 = |v: f64| format!("00{}", v.to_le_bytes().iter().map(|b| format!("{b:08b}")).collect::<String>());
+        // The lanes-only block, the body of the block test above (one
+        // lane, its two entries): the application's record sets the
+        // tail selector to 1 and ends the block at the closing pair —
+        // the cross-segment table accompanies a 0 selector only.
+        let bd = |v: f64| format!("00{}", v.to_le_bytes().iter().map(|b| format!("{b:08b}")).collect::<String>());
+        let entry = |kind: i32, fields: &[i32]| {
+            let mut e = bl(kind);
+            if kind == 0 {
+                e += "10";
+            }
+            for f in fields {
+                e += &bl(*f);
+            }
+            format!("{e}{}{}{}{} 0{}10{}", bl(0), bl(0), bd(0.5), "01", bl(-1), bl(-1))
+        };
+        let block = [
+            format!("0{}1 0", bl(0)),
+            format!("{}{}{}{} {}{}{}", bl(1), bl(1), bl(0), bl(1), bl(0), bl(0), bl(0)),
+            entry(8, &[1, 0, 1, 1]),
+            entry(0, &[2]),
+            format!("{}{}", bl(0), bl(0)),
+        ]
+        .concat();
+        // Head: BL 0 equations, BL 1, BL 0 speeds, BD 100, BL 1 selector.
+        let head = format!("10 {} 10 {} {}", bl(1), bd64(100.0), bl(1));
+        // A centerline's tail: BL 1 type, BL 2, 2, 2, 0, 3.
+        let tail = format!("{}{}{}{}{}{}", bl(1), bl(2), bl(2), bl(2), bl(0), bl(3));
+        let bits_to_data = |s: String| {
+            let s: Vec<u8> = s.bytes().filter(|b| *b == b'0' || *b == b'1').collect();
+            s.chunks(8).map(|c| c.iter().enumerate().fold(0u8, |a, (i, b)| a | ((b - b'0') << (7 - i)))).collect::<Vec<u8>>()
+        };
+        // The application's form: block, then the type.
+        let data = bits_to_data(format!("{head}{block}{tail}"));
+        assert_eq!(typed_at(&data, 0, data.len() * 8, 0.0, 200.0, true).map(|(k, _)| k), Some(AlignmentType::Centerline));
+        // The writer's form: BL 0 selector, BL 0 empty list, the type.
+        let data = bits_to_data(format!("10 {} 10 {} {}{}", bl(1), bd64(100.0), bl(0), tail));
+        assert_eq!(typed_at(&data, 0, data.len() * 8, 0.0, 200.0, true).map(|(k, _)| k), Some(AlignmentType::Centerline));
     }
 
     #[test]
@@ -4966,14 +5312,27 @@ mod tests {
         let bl = |v: i32| match v {
             0 => "10".to_string(),
             -1 => format!("00{}", "1".repeat(32)),
-            v => format!("01{:08b}", v),
+            _ => format!("01{:08b}", v),
         };
         let bd = |v: f64| format!("00{}", v.to_le_bytes().iter().map(|b| format!("{b:08b}")).collect::<String>());
         let node = format!("{}{}{}{}", bl(3), bl(-1), bl(3), bl(-1));
         let station = |kind: i32, offset: f64, region: f64, slopes: &[f64]| {
             let mut s = format!("{}{}{}{}0{node}{}", bl(3), bl(kind), bd(offset), bd(region), bl(slopes.len() as i32));
             for (side, inside, lane, slope) in [(1, 0, 1, slopes[0]), (2, 0, 1, slopes[1])] {
-                s += &format!("{}{}{}{}{}{}{}0{node}{}{}", bl(side), bl(inside), bl(lane), bl(3), bl(kind), bd(offset), bd(region), bd(0.0), bd(slope));
+                write!(
+                    s,
+                    "{}{}{}{}{}{}{}0{node}{}{}",
+                    bl(side),
+                    bl(inside),
+                    bl(lane),
+                    bl(3),
+                    bl(kind),
+                    bd(offset),
+                    bd(region),
+                    bd(0.0),
+                    bd(slope)
+                )
+                .unwrap();
             }
             s
         };
@@ -5014,7 +5373,7 @@ mod tests {
         let bl = |v: i32| match v {
             0 => "10".to_string(),
             -1 => format!("00{}", "1".repeat(32)),
-            v => format!("01{:08b}", v),
+            _ => format!("01{:08b}", v),
         };
         let bd = |v: f64| format!("00{}", v.to_le_bytes().iter().map(|b| format!("{b:08b}")).collect::<String>());
         let node = format!("{}{}{}{}", bl(3), bl(-1), bl(3), bl(-1));
@@ -5044,7 +5403,7 @@ mod tests {
         // BL 0x06034486 (00 + four bytes, low first), then two RD.
         let mut bits = String::from("00");
         for b in 0x0603_4486u32.to_le_bytes().iter().chain(1.5f64.to_le_bytes().iter()).chain((-2.25f64).to_le_bytes().iter()) {
-            bits += &format!("{b:08b}");
+            write!(bits, "{b:08b}").unwrap();
         }
         let data: Vec<u8> = bits.as_bytes().chunks(8).map(|c| c.iter().fold(0u8, |v, d| v << 1 | u8::from(*d == b'1'))).collect();
         let mut b = Bits::new(&data, 0, bits.len());

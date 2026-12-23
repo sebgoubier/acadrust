@@ -336,13 +336,7 @@ impl DxfReader {
                                 &mut diagnostics,
                             ),
                             "ACDSDATA" => self.read_acdsdata_section(&mut document),
-                            "THUMBNAILIMAGE" => {
-                                document.notifications.notify(
-                                    crate::notification::NotificationType::NotImplemented,
-                                    "THUMBNAILIMAGE section skipped",
-                                );
-                                self.skip_section()
-                            }
+                            "THUMBNAILIMAGE" => self.read_thumbnail_section(&mut document),
                             _ => {
                                 // Skip unknown section
                                 self.skip_section()
@@ -374,7 +368,8 @@ impl DxfReader {
                                 push_read_diagnostic(&mut diagnostics, diagnostic);
                                 skipped_source_records = skipped_source_records.saturating_add(1);
                                 // Try to skip to the end of the section
-                                let _ = self.skip_section();
+                                #[expect(clippy::let_underscore_must_use, reason = "a section that cannot be skipped fails the next read, which reports it")]
+                                let _: Result<()> = self.skip_section();
                             } else {
                                 return Err(e);
                             }
@@ -399,9 +394,10 @@ impl DxfReader {
         // (R12 STYLE entries) only receive their handles there, so running this
         // earlier would resolve every reference to a null handle.
         rewire_stale_text_style_references(&mut document);
+        drop_leader_hook_vertices(&mut document);
         rewire_dangling_layout_block_records(&mut document);
         if document.version < crate::types::DxfVersion::AC1032 {
-            super::multiline_attributes::merge(&mut document);
+            super::multiline_attributes::merge(&mut document, false);
         }
         document.ensure_model_layout();
         if document.version == crate::types::DxfVersion::AC1009 {
@@ -436,6 +432,12 @@ impl DxfReader {
         // subentities already reference them; rebuild the ids so the
         // references survive a re-encode to R2010+ formats.
         document.restore_constraint_vertex_ids();
+        // An annotative object saved down to an older format is stored as
+        // one copy per scale; rebuild it as AutoCAD does on open.
+        crate::io::recompose_annotative_objects(&mut document);
+        // An R14 hatch is an INSERT of a block with its definition in the
+        // INSERT's XDATA; AutoCAD opens it as a HATCH.
+        crate::io::convert_r14_hatches(&mut document);
 
         source_records = source_records.saturating_add(skipped_source_records);
         crate::objects::restore_table_entity_roundtrip(&mut document, &mut diagnostics);
@@ -698,6 +700,28 @@ impl DxfReader {
         Ok(())
     }
 
+    /// The drawing's preview: group 90 is its byte count, the 310 groups
+    /// carry the image (a DIB without its file header, or a PNG).
+    fn read_thumbnail_section(&mut self, document: &mut CadDocument) -> Result<()> {
+        let mut data = Vec::new();
+        while let Some(pair) = self.reader.read_pair()? {
+            match pair.code {
+                0 if pair.value_string == "ENDSEC" => break,
+                310 => section_reader::append_hex_bytes(&mut data, &pair.value_string),
+                _ => {}
+            }
+        }
+        if !data.is_empty() {
+            let format = if data.starts_with(b"\x89PNG") {
+                crate::document::PreviewFormat::Png
+            } else {
+                crate::document::PreviewFormat::Bmp
+            };
+            document.preview = Some(crate::document::Preview { format, data });
+        }
+        Ok(())
+    }
+
     /// Skip the current section
     fn skip_section(&mut self) -> Result<()> {
         while let Some(pair) = self.reader.read_pair()? {
@@ -772,6 +796,7 @@ fn renumber_proxy_classes(document: &mut CadDocument, file_classes: &[String]) {
             }
         }
     }
+    #[expect(clippy::iter_over_hash_type, reason = "each value is changed on its own")]
     for object in document.objects.values_mut() {
         if let crate::objects::ObjectType::ProxyObject(proxy) = object {
             document_number(&mut proxy.class_id);
@@ -834,6 +859,7 @@ fn rehandle_colliding_default_entries(
     for entity in document.entities() {
         count!(entity.common().handle.value());
     }
+    #[expect(clippy::iter_over_hash_type, reason = "counts each handle")]
     for handle in document.objects.keys() {
         count!(handle.value());
     }
@@ -937,6 +963,7 @@ fn rewire_dangling_layout_block_records(document: &mut CadDocument) {
         .collect();
     let mut dangling = Vec::new();
     let mut owned = std::collections::HashSet::new();
+    #[expect(clippy::iter_over_hash_type, reason = "the dangling layouts are sorted below")]
     for (handle, object) in &document.objects {
         if let ObjectType::Layout(layout) = object {
             if records.contains_key(&layout.block_record.value()) {
@@ -1013,7 +1040,74 @@ fn add_referenced_missing_layers(document: &mut CadDocument) {
         }
     }
     for name in missing {
-        let _ = document.layers.add(crate::tables::Layer::new(name));
+        document.layers.add_missing(crate::tables::Layer::new(name));
+    }
+}
+
+/// Takes the point a hook line starts at out of the vertices of the hooked
+/// leaders of a DXF drawing.
+///
+/// AutoCAD writes a LEADER with a hook (group 75 is 1) with that point as
+/// one more vertex before the last. DWG has no such vertex and the model
+/// follows DWG ([`Leader::vertices`](crate::entities::Leader)). The vertex
+/// before the last is taken for that point when the last two vertices lie
+/// along the horizontal direction and are one arrow apart: DIMASZ times
+/// DIMSCALE of the leader's dimension style with its `DSTYLE` overrides,
+/// which is how long AutoCAD draws a hook. A file of another writer that
+/// sets the flag and lists the leader's own vertices only keeps them, unless
+/// its last segment happens to be exactly that long and that way.
+///
+/// Runs after the whole file is read: the styles need not come before the
+/// entities.
+fn drop_leader_hook_vertices(document: &mut CadDocument) {
+    use crate::entities::leader::LeaderPathType;
+    let mut hooked: Vec<(Handle, f64)> = Vec::new();
+    for entity in document.entities() {
+        let EntityType::Leader(leader) = entity else {
+            continue;
+        };
+        if !leader.hookline_enabled
+            || leader.path_type != LeaderPathType::StraightLine
+            || leader.vertices.len() < 3
+        {
+            continue;
+        }
+        let Some(style) = document.dim_styles.get(&leader.dimension_style) else {
+            continue;
+        };
+        let overridden = style.with_overrides(&leader.common.extended_data);
+        let style = overridden.as_ref().unwrap_or(style);
+        // DIMSCALE 0 scales by the layout: no factor is known here.
+        let scale = if style.dimscale.is_finite() && style.dimscale != 0.0 {
+            style.dimscale.abs()
+        } else {
+            1.0
+        };
+        hooked.push((leader.common.handle, (style.dimasz * scale).abs()));
+    }
+    if hooked.is_empty() {
+        return;
+    }
+    let sizes: HashMap<Handle, f64> = hooked.into_iter().collect();
+    for entity in document.entities_mut_keep_raw() {
+        let EntityType::Leader(leader) = entity else {
+            continue;
+        };
+        let Some(&arrow) = sizes.get(&leader.common.handle) else {
+            continue;
+        };
+        let count = leader.vertices.len();
+        if count < 3 || !(arrow.is_finite() && arrow > 1e-12) {
+            continue;
+        }
+        let hook = leader.vertices[count - 1] - leader.vertices[count - 2];
+        let along = leader.horizontal_direction;
+        let (length, axis) = (hook.length(), along.length());
+        // What a coordinate loses as text, and no more.
+        let one_arrow = (length - arrow).abs() <= 1e-6 * arrow;
+        if one_arrow && axis > 1e-12 && hook.cross(&along).length() <= 1e-6 * length * axis {
+            leader.vertices.remove(count - 2);
+        }
     }
 }
 
@@ -1062,6 +1156,7 @@ pub(crate) fn rewire_stale_text_style_references(document: &mut CadDocument) {
 
     // ── MLEADERSTYLE (group 342) ──
     let mut stale_styles: Vec<(Handle, String)> = Vec::new();
+    #[expect(clippy::iter_over_hash_type, reason = "each style is updated on its own")]
     for (handle, object) in document.objects.iter() {
         if let crate::objects::ObjectType::MultiLeaderStyle(style) = object {
             if style.text_style_handle.is_some_and(is_stale) {

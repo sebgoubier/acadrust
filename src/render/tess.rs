@@ -670,7 +670,7 @@ fn facet_face(
 ///
 /// ACIS runs a face's outer loop anticlockwise about the face's outward
 /// normal, so the boundary's Newell normal orients the result.
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[expect(clippy::too_many_arguments, clippy::type_complexity, reason = "one argument per input of the face it tessellates, with the revolution profile as decoded")]
 fn facet_procedural(
     document: &SatDocument,
     face: &SatFace<'_>,
@@ -778,7 +778,7 @@ fn facet_procedural(
             (
                 parameters,
                 boundaries,
-                Box::new(interpolate) as Box<dyn Fn(f64, f64) -> Vector3>,
+                Box::new(interpolate),
             )
         };
 
@@ -855,7 +855,7 @@ fn affine_fit(pairs: &[((f64, f64), Vector3)]) -> impl Fn(f64, f64) -> Vector3 +
 /// p-curve parameters, if one of its parameter conventions reproduces the
 /// face boundary: profile parameter and angle in either order, the angle
 /// turning either way about the axis.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "one argument per parameter of the geometry it computes")]
 fn revolution_mapping(
     profile: &(usize, Vec<f64>, Vec<[f64; 4]>),
     root: [f64; 3],
@@ -913,7 +913,7 @@ fn revolution_mapping(
     // P-curve and edge samples pair by count, not by arc length, so allow a
     // few chords' worth of slack before giving up on the exact surface.
     (error <= (tolerance * 8.0).max(extent * 0.02))
-        .then(|| Box::new(make(swap, turn)) as Box<dyn Fn(f64, f64) -> Vector3>)
+        .then(|| -> Box<dyn Fn(f64, f64) -> Vector3> { Box::new(make(swap, turn)) })
 }
 
 fn face_loops(
@@ -956,7 +956,7 @@ fn loop_polyline(
         let Some(record) = document.resolve(cursor) else {
             break;
         };
-        let Some(coedge) = crate::entities::acis::SatCoedge::from_record(record) else {
+        let Some(coedge) = SatCoedge::from_record(record) else {
             break;
         };
         if let Some(index) = coedge.edge().index() {
@@ -1502,9 +1502,8 @@ fn triangulate_parameters(
     // Those zero-area ears are often three collinear ring points, and earcut
     // also deletes collinear ring points when it stalls. Either way a shared
     // edge sample is lost, so put each back on the triangle edge spanning it.
-    let uv_triangles =
+    let mut uv_triangles =
         restore_dropped_ring_points(uv_triangles, &ring_ranges, &mut parameters, &mut sources);
-    let mut uv_triangles = uv_triangles;
     orient_uv_ccw(&parameters, &mut uv_triangles);
     delaunay_flip_interior(&parameters, &mut uv_triangles, &boundary_edges);
     let tolerance = tolerance.abs().max(1e-6);
@@ -1513,7 +1512,8 @@ fn triangulate_parameters(
     // Split only interior edges, sharing every inserted midpoint between the
     // incident triangles so the refined mesh remains conforming.
     for _ in 0..16 {
-        let mut split_edges = std::collections::HashSet::new();
+        // In insertion order: it numbers the midpoints.
+        let mut split_edges = indexmap::IndexSet::new();
         for &[a, b, c] in &uv_triangles {
             let corners = [a, b, c];
             let world = corners.map(|index| {
@@ -1569,7 +1569,7 @@ fn triangulate_parameters(
             break;
         }
 
-        let mut midpoint_indices = std::collections::HashMap::new();
+        let mut midpoint_indices = HashMap::new();
         for &(first, second) in &split_edges {
             let (u0, h0) = parameters[first];
             let (u1, h1) = parameters[second];
@@ -1848,7 +1848,19 @@ fn facet_cone(
         let ring = close_ring(rings[0].clone());
         push_fan(&ring, apices[0], &frame, flip, tess);
     } else if rings.len() >= 2 {
-        push_ruled(&rings[0], &rings[1], &frame, flip, tess);
+        // A periodic band (two end rings that each wind once around the axis)
+        // with trim holes in its side cannot be ruled between two rings: the
+        // remaining loops are holes, not a second boundary. Such a face is the
+        // side of a tee's run (two end circles plus the branch intersection
+        // loop); ruling ring 0 to ring 1 flared it into a funnel and ignored
+        // the hole. Cut the band open along a seam that misses the holes and
+        // triangulate the strip with its holes in (angle, height) space.
+        let trimmed = rings.len() > 2
+            && apices.is_empty()
+            && facet_trimmed_cone_band(&frame, &rings, sense, tolerance, tess);
+        if !trimmed {
+            push_ruled(&rings[0], &rings[1], &frame, flip, tess);
+        }
     } else if rings.len() == 1 {
         let height_min = rings[0]
             .iter()
@@ -1878,6 +1890,190 @@ fn facet_cone(
         }
     }
     push_cone_isolines(&frame, &rings, tolerance, tess);
+}
+
+/// Facet a cone or cylinder face that is a periodic band with trim holes.
+///
+/// The three-loop cone faces of an extruded/boolean tee are of this shape: two
+/// end circles, each winding once about the axis, and a third loop that is the
+/// intersection with the branch. Ruling the first two rings together leaves the
+/// hole open and flares the band across the missing end (a funnel). Here every
+/// loop is decoded into `(angle, height)` surface parameters, the two winding
+/// loops are opened at a common seam that misses the holes, and the resulting
+/// parameter strip is triangulated with its holes, refined on the true surface.
+///
+/// Returns `false` when the loops are not that shape; the caller then keeps the
+/// previous two-ring ruling.
+fn facet_trimmed_cone_band(
+    frame: &ConeFrame,
+    loops: &[Vec<Vector3>],
+    sense: Sense,
+    tolerance: f64,
+    tess: &mut Tessellation,
+) -> bool {
+    if loops.len() < 3 {
+        return false;
+    }
+    let mut parameters = Vec::with_capacity(loops.len());
+    let mut boundaries = Vec::with_capacity(loops.len());
+    let mut windings = Vec::with_capacity(loops.len());
+    for ring in loops {
+        if ring.len() < 3 {
+            return false;
+        }
+        let mut uv = Vec::with_capacity(ring.len());
+        for &point in ring {
+            let angle = frame.angle(point);
+            let height = frame.height(point);
+            let angle = match uv.last() {
+                Some(&(previous, _)) => unwrap_angle(angle, previous),
+                None => angle,
+            };
+            uv.push((angle, height));
+        }
+        let first = uv[0];
+        let last = *uv.last().unwrap();
+        // Net angle travelled once round the loop: a full circle winds by TAU.
+        let winding = unwrap_angle(first.0, last.0) - first.0;
+        parameters.push(uv);
+        boundaries.push(ring.clone());
+        windings.push(winding);
+    }
+    let winding_bands = (0..parameters.len())
+        .filter(|&index| windings[index].abs() > PI)
+        .collect::<Vec<_>>();
+    if winding_bands.len() != 2 {
+        return false;
+    }
+    let holes = (0..parameters.len())
+        .filter(|index| !winding_bands.contains(index))
+        .collect::<Vec<_>>();
+    if holes.is_empty() {
+        // A plain two-ring band is `push_ruled`'s job.
+        return false;
+    }
+    let mean_height = |index: usize| {
+        parameters[index]
+            .iter()
+            .map(|point| point.1)
+            .sum::<f64>()
+            / parameters[index].len() as f64
+    };
+    // The two winding rings are the open ends; order them by height so the
+    // cut strip runs from the low end to the high end.
+    let (low_band, high_band) = if mean_height(winding_bands[0]) <= mean_height(winding_bands[1]) {
+        (winding_bands[0], winding_bands[1])
+    } else {
+        (winding_bands[1], winding_bands[0])
+    };
+    let low = mean_height(low_band);
+    let high = mean_height(high_band);
+    if !(high - low).is_finite() || high - low <= 1e-9 {
+        return false;
+    }
+    // Every hole must sit strictly between the two ends.
+    for &index in &holes {
+        if parameters[index]
+            .iter()
+            .any(|point| point.1 <= low + 1e-9 || point.1 >= high - 1e-9)
+        {
+            return false;
+        }
+    }
+    // Find a seam angle that misses every hole. The holes are shifted by whole
+    // turns (they do not wind), so every 32nd starting angle is tried.
+    let base = parameters[low_band][0].0;
+    let placed = (0..32).find_map(|step| {
+        let start = base + TAU * step as f64 / 32.0;
+        let mut placed = Vec::with_capacity(holes.len());
+        for &index in &holes {
+            let ring = &parameters[index];
+            let mean = ring.iter().map(|point| point.0).sum::<f64>() / ring.len() as f64;
+            let shift = ((start + PI - mean) / TAU).round() * TAU;
+            let moved = ring
+                .iter()
+                .map(|&(u, v)| (u + shift, v))
+                .collect::<Vec<_>>();
+            if moved
+                .iter()
+                .any(|point| point.0 <= start + 1e-9 || point.0 >= start + TAU - 1e-9)
+            {
+                return None;
+            }
+            placed.push((index, moved));
+        }
+        Some((start, placed))
+    });
+    let Some((start, placed)) = placed else {
+        return false;
+    };
+    let left = periodic_parameter_ring(&parameters[low_band], &boundaries[low_band], start);
+    let right = periodic_parameter_ring(&parameters[high_band], &boundaries[high_band], start);
+    // The two seam cuts at u = start and u = start + TAU are rulings of the
+    // cone, so the open strip closes with straight parameter edges.
+    let outer = left
+        .iter()
+        .copied()
+        .chain(right.iter().rev().copied())
+        .collect::<Vec<_>>();
+    let mut strip = vec![outer.iter().map(|&(u, v, _)| (u, v)).collect::<Vec<_>>()];
+    let mut sources = vec![outer
+        .iter()
+        .map(|&(_, _, point)| point)
+        .collect::<Vec<_>>()];
+    for (index, ring) in &placed {
+        strip.push(ring.clone());
+        sources.push(boundaries[*index].clone());
+    }
+    // Angle is a length once multiplied by the surface radius, so earcut sees
+    // the strip in comparable units.
+    let mid = (low + high) * 0.5;
+    let radius_scale = (frame
+        .major
+        .length()
+        .max(frame.minor.length())
+        * frame.scale_at(mid).abs())
+    .max(1e-6);
+    let scaled = strip
+        .iter()
+        .map(|ring| {
+            ring.iter()
+                .map(|&(u, v)| (u * radius_scale, v))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let surface = |a: f64, b: f64| frame.point_at(a / radius_scale, b);
+    let Some((uv, indices, sampled)) =
+        triangulate_parameters(&scaled, surface, tolerance, Some(&sources))
+    else {
+        return false;
+    };
+    if indices.is_empty() {
+        return false;
+    }
+    let flip = sense == Sense::Reversed;
+    for triangle in indices {
+        let corners = triangle.map(|index| {
+            let (u, v) = uv[index];
+            let angle = u / radius_scale;
+            (
+                angle,
+                v,
+                sampled[index].unwrap_or_else(|| frame.point_at(angle, v)),
+            )
+        });
+        let normals = corners.map(|(_, _, point)| frame.normal_at(point, flip));
+        push_triangle(
+            tess,
+            corners[0].2,
+            corners[1].2,
+            corners[2].2,
+            normals[0],
+            normals[1],
+            normals[2],
+        );
+    }
+    true
 }
 
 fn push_fan(
@@ -1967,9 +2163,9 @@ fn push_cone_isolines(
     _tolerance: f64,
     tess: &mut Tessellation,
 ) {
-    let Some(first) = rings.first() else {
+    if rings.is_empty() {
         return;
-    };
+    }
     let mut heights: Vec<f64> = rings
         .iter()
         .filter_map(|ring| ring.first().map(|point| frame.height(*point)))
@@ -1989,7 +2185,6 @@ fn push_cone_isolines(
             let end = frame.point_at(angle, high);
             tess.isolines.push(vec![start, end]);
         }
-        let _ = first;
     }
 }
 
@@ -2075,6 +2270,10 @@ impl ConeFrame {
     }
 
     fn normal_at(&self, point: Vector3, flip: bool) -> Vector3 {
+        // A cone/cylinder record can carry cos(half_angle) = -1: the same
+        // geometry with the opposite surface orientation (BricsCAD emits this
+        // for bore walls whose normals point towards the hole axis).
+        let orientation = if self.cos_half < 0.0 { -1.0 } else { 1.0 };
         let height = self.height(point);
         let angle = self.angle(point);
         let scale = self.scale_at(height);
@@ -2091,6 +2290,7 @@ impl ConeFrame {
         if self.major.cross(&self.minor).dot(&self.axis) < 0.0 {
             normal = normal * -1.0;
         }
+        normal = normal * orientation;
         if flip {
             normal = normal * -1.0;
         }
@@ -2533,6 +2733,10 @@ fn facet_torus(
     let north = unit(normal.cross(&east)).unwrap_or(Vector3::UNIT_Y);
     let major = torus.major_radius().abs().max(1e-9);
     let minor = torus.minor_radius().abs().max(1e-9);
+    // ACIS stores a signed minor radius; a negative value is the same tube
+    // traversed with the opposite surface normal. The sampled geometry is
+    // unchanged, but the analytic normal must follow the stored sign.
+    let minor_sign = if torus.minor_radius() < 0.0 { -1.0 } else { 1.0 };
     let major = (place.point(vec3(torus.center()) + east * major) - center).length();
     let minor = (place.point(vec3(torus.center()) + normal * minor) - center).length();
     let flip = sense == Sense::Reversed;
@@ -2549,6 +2753,7 @@ fn facet_torus(
         let v = TAU * (row as f64 / rows as f64);
         let tube = east * u.cos() + north * u.sin();
         let mut normal = unit(tube * v.cos() + normal * v.sin()).unwrap_or(tube);
+        normal = normal * minor_sign;
         if flip {
             normal = normal * -1.0;
         }
@@ -2637,6 +2842,9 @@ fn facet_trimmed_torus(
     let north = axis.cross(&east);
     let major = torus.major_radius().abs();
     let minor = torus.minor_radius().abs();
+    // A negative stored minor radius traverses the same tube with the
+    // opposite surface normal; the sampled geometry stays identical.
+    let minor_sign = if torus.minor_radius() < 0.0 { -1.0 } else { 1.0 };
     let stretch = place
         .linear
         .m
@@ -2654,7 +2862,10 @@ fn facet_trimmed_torus(
     };
     let normal_at = |u: f64, v: f64| {
         let radial = east * u.cos() + north * u.sin();
-        place.normal(oriented(radial * v.cos() + axis * v.sin(), sense))
+        place.normal(oriented(
+            (radial * v.cos() + axis * v.sin()) * minor_sign,
+            sense,
+        ))
     };
     let mut emit = |vertices: [(f64, f64, Vector3); 3]| {
         let uv = vertices.map(|(u, v, _)| (u, v));
@@ -2840,6 +3051,38 @@ fn facet_trimmed_torus(
         for (_, v, _) in &mut right {
             *v += shift;
         }
+        // Two trim circles that both wind around the tube bound the same two
+        // half-torus bands, one of which is the mirror of the other. Their
+        // stored loop direction says which side carries the face: for an outer
+        // boundary the material lies on the left of the loop, so the parameter
+        // step between the ring pair must carry the opposite sign. Only a half
+        // turn is ambiguous this way; a narrow band's trim circles leave no
+        // second full band to choose, so leave those untouched.
+        let winding = |ring: &Vec<(f64, f64)>| -> f64 {
+            ring.iter()
+                .zip(ring.iter().skip(1))
+                .map(|(previous, next)| next.0 - previous.0)
+                .sum()
+        };
+        // A reversed face turns its loops' left side, and so the band they
+        // bound, to the other side of the surface's parameter plane.
+        let face_sign = if sense == Sense::Reversed { -1.0 } else { 1.0 };
+        let loop_sign = if winding(&parameters[0]) < 0.0 {
+            -face_sign
+        } else {
+            face_sign
+        };
+        let step_between_rings = right.first().map_or(0.0, |point| point.1)
+            - left.first().map_or(0.0, |point| point.1);
+        let half_turn = (step_between_rings.abs() - PI).abs() < 0.25;
+        if half_turn && step_between_rings.signum() == loop_sign {
+            // Move the second ring to the neighbouring turn: same band width,
+            // opposite side of the torus.
+            let turn = -step_between_rings.signum() * TAU;
+            for (_, value, _) in &mut right {
+                *value += turn;
+            }
+        }
         let world_radius = (major + minor)
             * place
                 .linear
@@ -2894,27 +3137,26 @@ fn facet_trimmed_torus(
             }
         }
         return;
-    } else {
-        // Put holes in the same periodic copy as the exterior, even when
-        // their first points lie on opposite sides of atan2's branch cut.
-        let mean = |ring: &Vec<(f64, f64)>| {
-            ring.iter()
-                .fold((0.0, 0.0), |sum, p| (sum.0 + p.0, sum.1 + p.1))
-        };
-        let reference = parameters.iter().max_by_key(|ring| ring.len()).unwrap();
-        let reference_mean = mean(reference);
-        let reference_mean = (
-            reference_mean.0 / reference.len() as f64,
-            reference_mean.1 / reference.len() as f64,
-        );
-        for ring in &mut parameters {
-            let center = mean(ring);
-            let shift_u = ((reference_mean.0 - center.0 / ring.len() as f64) / TAU).round() * TAU;
-            let shift_v = ((reference_mean.1 - center.1 / ring.len() as f64) / TAU).round() * TAU;
-            for point in ring {
-                point.0 += shift_u;
-                point.1 += shift_v;
-            }
+    }
+    // Put holes in the same periodic copy as the exterior, even when
+    // their first points lie on opposite sides of atan2's branch cut.
+    let mean = |ring: &Vec<(f64, f64)>| {
+        ring.iter()
+            .fold((0.0, 0.0), |sum, p| (sum.0 + p.0, sum.1 + p.1))
+    };
+    let reference = parameters.iter().max_by_key(|ring| ring.len()).unwrap();
+    let reference_mean = mean(reference);
+    let reference_mean = (
+        reference_mean.0 / reference.len() as f64,
+        reference_mean.1 / reference.len() as f64,
+    );
+    for ring in &mut parameters {
+        let center = mean(ring);
+        let shift_u = ((reference_mean.0 - center.0 / ring.len() as f64) / TAU).round() * TAU;
+        let shift_v = ((reference_mean.1 - center.1 / ring.len() as f64) / TAU).round() * TAU;
+        for point in ring {
+            point.0 += shift_u;
+            point.1 += shift_v;
         }
     }
     let Some((parameters, indices, sources)) =
@@ -4456,7 +4698,7 @@ mod tests {
                 "triangle in the hole"
             );
         }
-        let expected = TAU * (v1 - v0) - std::f64::consts::PI * hr * hr;
+        let expected = TAU * (v1 - v0) - PI * hr * hr;
         assert!(
             (parameter_area - expected).abs() < expected * 0.005,
             "covers {parameter_area}, expected {expected}"
@@ -4548,14 +4790,13 @@ mod tests {
 
     #[test]
     fn unreadable_intcurves_follow_their_pcurve_on_a_neighbouring_face() {
-        let document = unreadable_intcurve_on_twisted_patch();
+        let mut document = unreadable_intcurve_on_twisted_patch();
         let edge_record = document
             .records
             .iter()
             .find(|r| r.is_a("edge"))
             .unwrap()
             .clone();
-        let mut document = document;
         // Point the edge at its coedge, as complete B-rep links do.
         let coedge = document.records.iter().find(|r| r.is_a("coedge")).unwrap().index;
         let edge_index = edge_record.index as usize;
@@ -4919,6 +5160,130 @@ mod tests {
                     .any(|p| (*p - *point).length() < 1e-10));
             }
         }
+    }
+
+    #[test]
+    fn trimmed_torus_with_negative_minor_radius_keeps_normals_outward() {
+        // ACIS may store a torus with a negative minor radius: the same tube,
+        // traversed with the opposite surface normal. The sampled geometry is
+        // unchanged, but every analytic normal must follow the stored sign.
+        let mut document = SatDocument::new_body();
+        let index =
+            document.add_torus_surface([0.0; 3], [0.0, 0.0, 1.0], 4.0, -1.0, [1.0, 0.0, 0.0]);
+        let place = Placement::from_document(&document);
+        let torus = SatTorusSurface::from_record(
+            document.records.iter().find(|record| record.index == index).unwrap(),
+        )
+        .unwrap();
+        let at = |u: f64, v: f64| {
+            let radial = Vector3::new(u.cos(), u.sin(), 0.0);
+            radial * (4.0 + v.cos()) + Vector3::UNIT_Z * v.sin()
+        };
+        let samples = 64;
+        let ring = |v: f64| {
+            (0..samples)
+                .map(|step| at(TAU * step as f64 / samples as f64, v))
+                .collect::<Vec<_>>()
+        };
+        let mut tess = Tessellation::new();
+        facet_trimmed_torus(
+            &torus,
+            &[ring(0.4), ring(-0.4)],
+            Sense::Forward,
+            &place,
+            0.05,
+            &mut tess,
+        );
+        assert!(!tess.triangles.is_empty(), "negative-minor band emitted no triangles");
+        orient_triangles(&mut tess);
+        for (corners, normals) in tess
+            .triangles
+            .chunks_exact(3)
+            .zip(tess.normals.chunks_exact(3))
+        {
+            let centroid = (corners[0] + corners[1] + corners[2]) / 3.0;
+            let u = centroid.y.atan2(centroid.x);
+            let radial = Vector3::new(u.cos(), u.sin(), 0.0);
+            let v = centroid.z.atan2(centroid.x.hypot(centroid.y) - 4.0);
+            // The stored minor radius is -1: outward is the negative of the
+            // positive-radius analytic normal at the same sampled parameter.
+            let outward = (radial * v.cos() + Vector3::UNIT_Z * v.sin()) * -1.0;
+            let geometric = (corners[1] - corners[0]).cross(&(corners[2] - corners[0]));
+            assert!(
+                geometric.dot(&outward) > 0.0,
+                "negative-minor torus triangle still winds inward"
+            );
+            for normal in normals {
+                assert!(
+                    normal.dot(&outward) > 0.0,
+                    "negative-minor torus vertex normal still points inward"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cone_surface_with_negative_cos_half_flips_its_normal() {
+        // BricsCAD encodes bore cylinders as cone-surface with
+        // cos(half_angle) = -1: same geometry, opposite surface normal.
+        let frame = ConeFrame {
+            center: Vector3::ZERO,
+            axis: Vector3::UNIT_Z,
+            major: Vector3::UNIT_X * 2.0,
+            minor: Vector3::UNIT_Y * 2.0,
+            sin_half: 0.0,
+            cos_half: -1.0,
+            radius: 2.0,
+        };
+        let point = frame.point_at(0.0, 0.0);
+        let normal = frame.normal_at(point, false);
+        assert!(
+            normal.dot(&Vector3::UNIT_X) < 0.0,
+            "cos_half = -1 did not flip the cone/cylinder normal: {normal:?}"
+        );
+    }
+
+    #[test]
+    fn trimmed_torus_half_band_is_faceted_on_the_side_its_loops_bound() {
+        // A half-torus band (like a U-bolt bend) between two minor-circle trim
+        // loops at u = 0 and u = pi. Both loops together bound two possible
+        // bands: the +Z half and its mirror. ACIS stores the +Z half as a
+        // forward-walking loop at u = pi and a backward-walking loop at u = 0.
+        // The emitter must pick the +Z band; before the fix it silently picked
+        // the mirror band, placing the whole bend on the wrong side.
+        let mut sat = SatDocument::new_body();
+        let index = sat.add_torus_surface([0.0; 3], [0.0, -1.0, 0.0], 53.0, 6.0, [1.0, 0.0, 0.0]);
+        let place = Placement::from_document(&sat);
+        let torus = SatTorusSurface::from_record(
+            sat.records.iter().find(|record| record.index == index).unwrap(),
+        )
+        .unwrap();
+        let at = |u: f64, v: f64| {
+            let radial = 53.0 + 6.0 * v.cos();
+            Vector3::new(radial * u.cos(), -6.0 * v.sin(), radial * u.sin())
+        };
+        let samples = 64;
+        let forward = (0..samples)
+            .map(|index| at(PI, TAU * index as f64 / samples as f64))
+            .collect::<Vec<_>>();
+        let backward = (0..samples)
+            .rev()
+            .map(|index| at(0.0, TAU * index as f64 / samples as f64))
+            .collect::<Vec<_>>();
+        let mut tess = Tessellation::new();
+        facet_trimmed_torus(&torus, &[forward, backward], Sense::Forward, &place, 0.05, &mut tess);
+        assert!(!tess.triangles.is_empty());
+        let count = tess.triangles.len() as f64;
+        let mean_z = tess
+            .triangles
+            .iter()
+            .map(|point| point.z)
+            .sum::<f64>()
+            / count;
+        assert!(
+            mean_z > 10.0,
+            "half-torus band was tessellated on the mirror side (mean z {mean_z})"
+        );
     }
 
     #[test]
@@ -5388,7 +5753,7 @@ mod tests {
         let bump = 0.19012000000000745;
         let high = 2.090120000000006;
         let angles = [
-            1.5707963267948966,
+            std::f64::consts::FRAC_PI_2,
             1.6689710972195777,
             1.7671458676442586,
             1.8653206380689396,
@@ -5404,7 +5769,7 @@ mod tests {
             2.84706834231575,
             2.945243112740431,
             3.043417883165112,
-            3.141592653589793,
+            PI,
         ];
         let mut ring: Vec<(f64, f64)> = angles
             .iter()
@@ -5455,6 +5820,19 @@ mod tests {
         }
         for normal in &tess.normals {
             assert!(normal.z > 0.99, "normal not repaired: {normal:?}");
+        }
+    }
+
+    /// The inserted midpoints are numbered the same way on every run.
+    #[test]
+    fn trimmed_parameter_triangulation_is_the_same_every_time() {
+        let ring = vec![(0.0, 0.0), (1.5, 0.0), (3.0, 0.0), (3.0, 4.0), (1.5, 4.0), (0.0, 4.0)];
+        let point_at = |a: f64, h: f64| Vector3::new(5.0 * a.cos(), 5.0 * a.sin(), h);
+        let triangulate = || triangulate_parameters(&[ring.clone()], point_at, 0.01, None).unwrap();
+        let first = triangulate();
+        assert!(first.0.len() > ring.len() + 4, "no midpoints inserted");
+        for run in 1..8 {
+            assert!(triangulate() == first, "run {run} differs from the first");
         }
     }
 
@@ -5960,5 +6338,80 @@ mod audit {
         let target = std::path::PathBuf::from(std::env::var("ACADRUST_TESS_AUDIT_OUT").unwrap());
         std::fs::write(&target, lines.join("\n")).unwrap();
         eprintln!("{} files, report {}", files.len(), target.display());
+    }
+}
+
+#[cfg(test)]
+mod trimmed_cone_band_tests {
+    use super::*;
+    use crate::entities::acis::primitives;
+
+    fn ring(frame: &ConeFrame, height: f64, count: usize) -> Vec<Vector3> {
+        (0..count)
+            .map(|index| {
+                frame.point_at(TAU * index as f64 / count as f64, height)
+            })
+            .collect()
+    }
+
+    fn triangle_area_sum(triangles: &[Vector3]) -> f64 {
+        triangles
+            .chunks_exact(3)
+            .map(|triangle| {
+                0.5 * (triangle[1] - triangle[0])
+                    .cross(&(triangle[2] - triangle[0]))
+                    .length()
+            })
+            .sum()
+    }
+
+    /// A periodic cone band with two winding end rings and a closed trim hole in
+    /// between is the tessellated shape of a tee run face. Ruling only the first
+    /// two loops drops the hole and covers the full band instead.
+    #[test]
+    fn trimmed_cone_band_leaves_its_trim_hole_open() {
+        let sat = primitives::build_cylinder([0.0, 0.0, 0.0], 5.0, 20.0);
+        let place = Placement::from_document(&sat);
+        let mut cone = None;
+        for face in sat.faces() {
+            let Some(surface) = sat.resolve(face.surface()) else {
+                continue;
+            };
+            if let Some(found) = SatConeSurface::from_record(surface) {
+                cone = Some(found);
+                break;
+            }
+        }
+        let cone = cone.expect("cylinder has a cone surface");
+        let frame = ConeFrame::from_surface(&cone, &place);
+        let low = ring(&frame, 0.0, 48);
+        let high = ring(&frame, 20.0, 48);
+        // Closed trim hole on the side: an ellipse in (angle, height) space that
+        // stays strictly between the two ends and never wraps around the axis.
+        let hole = (0..48)
+            .map(|index| {
+                let phase = TAU * index as f64 / 48.0;
+                frame.point_at(phase.cos(), 10.0 + 4.0 * phase.sin())
+            })
+            .collect::<Vec<_>>();
+        let mut tess = Tessellation::new();
+        facet_cone(
+            &cone,
+            &[low, high, hole],
+            Sense::Forward,
+            &place,
+            0.05,
+            &mut tess,
+        );
+        let full_band = TAU * 5.0 * 20.0;
+        let area = triangle_area_sum(&tess.triangles);
+        assert!(
+            area < full_band * 0.97,
+            "the trim hole was ignored: triangulated {area:.1} mm2 of the full band {full_band:.1} mm2"
+        );
+        assert!(
+            area > full_band * 0.70,
+            "the trimmed band lost surface: triangulated {area:.1} mm2 of the full band {full_band:.1} mm2"
+        );
     }
 }

@@ -159,7 +159,9 @@ fn bl_bits(v: i32) -> String {
     match v {
         0 => "10".into(),
         1..=255 => format!("01{v:08b}"),
-        v => std::iter::once("00".to_string()).chain(v.to_le_bytes().iter().map(|b| format!("{b:08b}"))).collect(),
+        _ => std::iter::once("00".to_string())
+            .chain(v.to_le_bytes().iter().map(|b| format!("{b:08b}")))
+            .collect(),
     }
 }
 
@@ -271,7 +273,7 @@ impl PointQuery {
                 if values.is_empty() || values.iter().any(|n| *n == 0 || *n > i32::MAX as u32) {
                     return Err(invalid("point group needs point numbers"));
                 }
-                Criteria { attribute: &POINT_NUMBER, comparison: Comparison::Equal, constants: values.into_iter().map(Constant::Number).collect() }
+                Criteria { attribute: &POINT_NUMBER, comparison: Comparison::Equal, constants: number_constants(&values) }
             }
             PointQuery::Elevation(c, v) => {
                 if !v.is_finite() {
@@ -663,7 +665,7 @@ fn statement_leaves(doc: &CadDocument, st: &Statement, depth: usize) -> Result<(
                     leaves.extend(l2);
                     leaves.push(leaf(&GROUP, GROUP.id, None));
                 }
-                v => {
+                _ => {
                     strings.extend(leaf_texts(op));
                     leaves.push(leaf(a, a.id, Some(v)));
                 }
@@ -884,6 +886,28 @@ fn query_parts(nodes: &[&str]) -> Option<(Vec<(bool, Comparison, Vec<Kind>)>, us
     Some((parts, at))
 }
 
+/// The numbers of a numbers part's constants, `a-b` runs taken whole.
+/// ponytail: runs expand into the list; a run over a million numbers is
+/// left unread rather than allocated.
+fn number_ranges(values: &[String]) -> Option<Vec<u32>> {
+    let mut out = Vec::new();
+    for t in values {
+        let (a, b) = match t.split_once('-') {
+            Some((a, b)) => (a.trim().parse::<u32>().ok()?, b.trim().parse::<u32>().ok()?),
+            None => {
+                let n = t.trim().parse::<u32>().ok()?;
+                (n, n)
+            }
+        };
+        let (a, b) = (a.min(b), a.max(b));
+        if out.len() as u64 + u64::from(b - a) >= 1_000_000 {
+            return None;
+        }
+        out.extend(a..=b);
+    }
+    Some(out)
+}
+
 /// A part's rule from the attribute its node records name (value type and
 /// flags), its comparison, which constants are ranges and their texts.
 fn rule_query(value_type: u8, flags: u8, comparison: Comparison, ranges: &[bool], values: Vec<String>) -> Option<PointQuery> {
@@ -891,8 +915,12 @@ fn rule_query(value_type: u8, flags: u8, comparison: Comparison, ranges: &[bool]
         (2, 0x50, _, [true]) => {
             let t = &values[0];
             let cut = t.char_indices().skip(1).find(|(_, c)| *c == '-')?.0;
-            PointQuery::ElevationRange(t[..cut].parse().ok()?, t[cut + 1..].parse().ok()?)
+            let (low, high) = t.split_at_checked(cut)?;
+            PointQuery::ElevationRange(low.parse().ok()?, high.strip_prefix('-')?.parse().ok()?)
         }
+        // A number range ("1-3", as the application's group properties
+        // store a "With numbers matching" run) reads as its numbers.
+        (1, 0x50, Comparison::Equal, _) if ranges.iter().any(|r| *r) => PointQuery::Numbers(number_ranges(&values)?),
         _ if ranges.iter().any(|r| *r) => return None,
         (1, 0x50, Comparison::Equal, _) => PointQuery::Numbers(values.iter().map(|t| t.parse().ok()).collect::<Option<_>>()?),
         (2, 0x50, c, [false]) => PointQuery::Elevation(c, values[0].parse().ok()?),
@@ -935,6 +963,7 @@ pub(super) struct GroupSettings {
 }
 
 impl Default for GroupSettings {
+    #[expect(clippy::string_slice, reason = "`GROUP_TAIL` is a constant bit string of '0' and '1'")]
     fn default() -> Self {
         GroupSettings { flags: 0, run: 0, elevation: 0.0, raw: None, classification: (CLASSIFICATION_NONE, None), rest: GROUP_TAIL[14..].to_string() }
     }
@@ -1107,7 +1136,7 @@ pub fn set_point_group_styles(doc: &mut CadDocument, group: Handle, point_style:
 /// `BL id, BL 0, BL 0` (no override lists or keys), `a` = 0 in its byte
 /// form, 5 + 6 constant bits, `BL serial`, the numbers as `RL`, then two
 /// constant bits, `BD 0`, the extents (min, max) and [`GROUP_TAIL`].
-pub(super) fn write_group(doc: &mut CadDocument, handle: Handle, owner: Handle, g: &Group) -> Result<(), DxfError> {
+pub(super) fn write_group(doc: &mut CadDocument, handle: Handle, owner: Handle, g: &Group<'_>) -> Result<(), DxfError> {
     let (min, max) = g.extents.unwrap_or((Vector3::new(1e20, 1e20, 1e20), Vector3::new(-1e20, -1e20, -1e20)));
     let mut strings = match g.name {
         Some(name) => vec![name.to_string(), g.description.to_string(), "AeccImpPG".into()],
@@ -1179,6 +1208,41 @@ fn group_named(doc: &CadDocument, name: &str) -> Option<Handle> {
 
 /// Members of a query among `points` (sorted) and their extents; `groups`
 /// holds the members of the point groups it takes in.
+/// The constants of a number list: a maximal run of consecutive numbers
+/// becomes one range constant, the form the application itself stores (the
+/// tutorials group "Existing Ground Points" holds the numbers 1..=2405 and
+/// the application keeps them as the single range text `1-2405`, an AND of
+/// `>=` and `<=` comparisons; individual numbers stay individual). Numbers
+/// written as one comparison per point of a long run make a query statement
+/// record the application cannot load — it opens the drawing with the
+/// recovery prompt (the ent24u defect, md5 `41377ed1…`).
+fn number_constants(values: &[u32]) -> Vec<Constant> {
+    fn run(lo: u32, hi: u32) -> Constant {
+        if lo == hi {
+            Constant::Number(lo)
+        } else {
+            Constant::Range(f64::from(lo), f64::from(hi))
+        }
+    }
+    let mut out = Vec::new();
+    let mut open: Option<(u32, u32)> = None;
+    for &n in values {
+        match open {
+            Some((lo, hi)) if hi + 1 == n => open = Some((lo, n)),
+            some => {
+                if let Some((lo, hi)) = some {
+                    out.push(run(lo, hi));
+                }
+                open = Some((n, n));
+            }
+        }
+    }
+    if let Some((lo, hi)) = open {
+        out.push(run(lo, hi));
+    }
+    out
+}
+
 fn members(points: &[CogoPoint], query: &PointQuery, groups: &Members) -> (Vec<u32>, Option<(Vector3, Vector3)>) {
     let mut numbers: Vec<u32> = points.iter().filter(|p| query.selects(p, false, groups)).map(|p| p.number).collect();
     numbers.sort_unstable();
@@ -1262,7 +1326,8 @@ pub fn add_point_group(doc: &mut CadDocument, name: &str, description: Option<&s
 pub fn add_point_group_query(doc: &mut CadDocument, name: &str, description: Option<&str>, query: &PointQuery) -> Result<Handle, DxfError> {
     let criteria = query.statement()?;
     let s = support(doc)?;
-    let list = entries(doc, s.group_node).ok_or_else(|| invalid("point group node cannot be read"))?;
+    let mut list =
+        entries(doc, s.group_node).ok_or_else(|| invalid("point group node cannot be read"))?;
     if name.is_empty() || list.iter().any(|e| e.name.eq_ignore_ascii_case(name)) {
         return Err(invalid("point group name is empty or already used"));
     }
@@ -1271,9 +1336,26 @@ pub fn add_point_group_query(doc: &mut CadDocument, name: &str, description: Opt
     let id = tags.filter(|t| *t & 0x8000_0000 != 0).max().map_or(FIRST_GROUP_TAG, |t| (t + 1).max(FIRST_GROUP_TAG)) as i32;
     let handle = doc.allocate_handle();
     let serial = next_serial(doc, &list);
-    let mut list = list;
-    bucket_insert(&mut list, Entry { id, handle, name: name.into() }, |e| e.id);
-    write_point_group(doc, &s, handle, id, serial, name, description.unwrap_or(""), query, criteria)?;
+    bucket_insert(
+        &mut list,
+        Entry {
+            id,
+            handle,
+            name: name.into(),
+        },
+        |e| e.id,
+    );
+    write_point_group(
+        doc,
+        &s,
+        handle,
+        id,
+        serial,
+        name,
+        description.unwrap_or(""),
+        query,
+        criteria,
+    )?;
     let root = root(doc).ok_or_else(|| invalid("drawing has no root tree node"))?;
     write_group_node(doc, s.group_node, root, &list, s.defaults.label_style, s.defaults.point_style)?;
     Ok(handle)
@@ -1314,7 +1396,7 @@ pub fn point_group_query(doc: &CadDocument, group: Handle) -> Option<PointQuery>
     read_query(doc, Handle::new(*d.handles.get(2)?))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "one argument per field of the record it writes")]
 fn write_point_group(doc: &mut CadDocument, s: &Support, handle: Handle, id: i32, serial: i32, name: &str, description: &str, query: &PointQuery, criteria: Statement) -> Result<(), DxfError> {
     let (numbers, extents) = members(&super::points::cogo_points(doc), query, &group_members(doc));
     let query = set_query(doc, &format!("Point Group Query - {name}"), id.wrapping_add(1), criteria)?;
@@ -1641,8 +1723,8 @@ fn write_custom_query(doc: &mut CadDocument, handle: Handle, outer: Handle, tag:
 /// sentinel records (value type 7, flags 0xff, no comparison code and no
 /// leaf; the record or head before one carries the 0011111 marker —
 /// byte-verified against an application save, 2026-11-29).
-fn read_custom_query(b: &mut Bits, texts: &[String], k: usize) -> Option<QueryExpression> {
-    let header = |b: &mut Bits| -> Option<(Option<PointAttribute>, bool)> {
+fn read_custom_query(b: &mut Bits<'_>, texts: &[String], k: usize) -> Option<QueryExpression> {
+    let header = |b: &mut Bits<'_>| -> Option<(Option<PointAttribute>, bool)> {
         let (value_type, flags) = (b.bits_value(3)?, b.bits_value(8)?);
         let z8 = b.bits_value(8)?;
         let z4 = b.bits_value(4)?;
@@ -1715,7 +1797,7 @@ mod tests {
         let q = PointQuery::RawDescription(vec!["TR*".into()]);
         set_point_group_query(&mut doc, g, "B", Some("d"), &q).unwrap();
         assert_eq!(point_group_query(&doc, g), Some(q));
-        let all = super::super::points::support(&mut doc).unwrap().all_points;
+        let all = support(&mut doc).unwrap().all_points;
         assert_eq!(point_group_query(&doc, all), None);
     }
 
@@ -1741,8 +1823,8 @@ mod tests {
         let h = add_point_group_query(&mut doc, "H", None, &PointQuery::WithGroups(None, vec!["G".into()])).unwrap();
         assert_eq!(point_group_query(&doc, h), Some(PointQuery::WithGroups(None, vec!["G".into()])));
         // Only taken in, and only groups whose query is read.
-        assert!(add_point_group_query(&mut doc, "X", None, &PointQuery::Excluding(None, Box::new(PointQuery::WithGroups(None, vec!["G".into()])))).is_err());
-        assert!(add_point_group_query(&mut doc, "Y", None, &PointQuery::WithGroups(None, vec!["missing".into()])).is_err());
+        add_point_group_query(&mut doc, "X", None, &PointQuery::Excluding(None, Box::new(PointQuery::WithGroups(None, vec!["G".into()])))).unwrap_err();
+        add_point_group_query(&mut doc, "Y", None, &PointQuery::WithGroups(None, vec!["missing".into()])).unwrap_err();
     }
 
     #[test]
@@ -1753,7 +1835,7 @@ mod tests {
         crate::classes::civil::add_cogo_point(&mut doc, Some(1), Vector3::new(1.0, 2.0, 3.0), None, None, None).unwrap();
         let a = add_point_group(&mut doc, "A", None, &[1]).unwrap();
         let b = add_point_group(&mut doc, "B", Some("second"), &[1]).unwrap();
-        let all = super::super::points::support(&mut doc).unwrap().all_points;
+        let all = support(&mut doc).unwrap().all_points;
         let order = |doc: &CadDocument, h: Handle| match doc.objects.get(&h) {
             Some(crate::objects::ObjectType::Arch(o)) => o.point_group_draw_order(),
             _ => None,
@@ -1791,7 +1873,7 @@ mod tests {
         // An OR under an AND gets parentheses; AND NOT is refused.
         let e = QueryExpression::And(Box::new(n(Comparison::Equal, 1)), Box::new(QueryExpression::Or(Box::new(n(Comparison::Equal, 2)), Box::new(n(Comparison::Equal, 3)))));
         assert_eq!(custom_terms(&e).unwrap().iter().map(|t| (t.open, t.close)).collect::<Vec<_>>(), vec![(false, false), (true, false), (false, true)]);
-        assert!(custom_terms(&QueryExpression::And(Box::new(n(Comparison::Equal, 1)), Box::new(QueryExpression::Not(Box::new(n(Comparison::Equal, 2)))))).is_err());
+        custom_terms(&QueryExpression::And(Box::new(n(Comparison::Equal, 1)), Box::new(QueryExpression::Not(Box::new(n(Comparison::Equal, 2)))))).unwrap_err();
         // Nested parentheses: each parenthesis beyond the one a comparison
         // can carry is an empty-text comparison of the wrapped attribute
         // (PQ02 D4, PQ04). `((n >= 2))`:
@@ -1842,14 +1924,14 @@ mod tests {
         ];
         let mut doc = CadDocument::new();
         doc.version = crate::types::DxfVersion::AC1032;
-        crate::classes::civil::add_cogo_point(&mut doc, Some(1), crate::types::Vector3::new(0.0, 0.0, 0.0), None, None, None).unwrap();
+        crate::classes::civil::add_cogo_point(&mut doc, Some(1), Vector3::new(0.0, 0.0, 0.0), None, None, None).unwrap();
         for (i, (e, _, _, _)) in cases.iter().enumerate() {
             add_point_group_query(&mut doc, &format!("Q{i}"), None, &PointQuery::Custom(e.clone())).unwrap();
         }
         let path = std::env::temp_dir().join(format!("rq-sentinel-{}.dwg", std::process::id()));
         crate::DwgWriter::write_to_file(&path, &doc).unwrap();
-        let mut back = crate::DwgReader::from_file(&path).unwrap().read().unwrap();
-        let _ = std::fs::remove_file(&path);
+        let back = crate::DwgReader::from_file(&path).unwrap().read().unwrap();
+        std::fs::remove_file(&path).unwrap();
         let mut statements: Vec<_> = back.objects.values().filter_map(|o| match o {
             crate::objects::ObjectType::Arch(a) if a.dxf_name == "AECC_QUERY_STATEMENT" => Some(a.clone()),
             _ => None,

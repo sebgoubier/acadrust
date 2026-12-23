@@ -205,9 +205,8 @@ impl ArchEntityData {
     pub fn transform_points(
         &mut self,
         graphic_data: &mut Option<Vec<u8>>,
-        map: impl FnMut(Vector3) -> Vector3,
+        mut map: impl FnMut(Vector3) -> Vector3,
     ) -> Result<(), ArchEditError> {
-        let mut map = map;
         let Some(first) = self.profiles.iter().flatten().next().copied() else {
             return Err(ArchEditError::UnsupportedLayout);
         };
@@ -269,7 +268,7 @@ fn translate_plan_frame(
     graphic_data: &mut Option<Vec<u8>>,
     delta: Vector3,
 ) -> Result<(), ArchEditError> {
-    let Some(frame) = super::geometry::native_plan_frame(data, 569) else {
+    let Some(frame) = super::geometry::wall_plan_frame(data) else {
         return Err(ArchEditError::UnsupportedLayout);
     };
     if frame.values[2].abs() > 1e-9 {
@@ -284,7 +283,7 @@ fn translate_plan_frame(
         let Some(raw) = next.raw_dwg_data.as_mut() else {
             return Err(ArchEditError::UnsupportedLayout);
         };
-        if !super::geometry::write_bit_doubles_at(
+        if !write_bit_doubles_at(
             raw,
             &[(frame.positions[0], x), (frame.positions[1], y)],
         ) {

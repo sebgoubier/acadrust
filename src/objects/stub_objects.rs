@@ -73,6 +73,12 @@ pub struct VisualStyle {
     /// complete raw object record, makes visual styles editable and portable
     /// across DWG versions without silently resetting the unexposed fields.
     pub properties: Vec<VisualStyleProperty>,
+    /// Whether the 2010+ part of `properties` was restored from the style's
+    /// `ACAD_XREC_ROUNDTRIP` record (a style read from a pre-2010 file). Only
+    /// then is that record a stand-in for the properties, folded into the
+    /// style when a 2010+ DWG is written; a record next to properties the
+    /// style held itself is written as it is.
+    pub restored_from_roundtrip: bool,
 }
 
 impl VisualStyle {
@@ -94,6 +100,7 @@ impl VisualStyle {
             internal_use_only: false,
             extended_lighting_model: 2,
             properties: Vec::new(),
+            restored_from_roundtrip: false,
         }
     }
 
@@ -336,6 +343,7 @@ impl VisualStyle {
         ]
     }
 
+    #[expect(clippy::string_slice, reason = "`digits` counts leading ASCII digits")]
     pub(crate) fn restore_post_2010_properties(
         &mut self,
         entries: &[crate::objects::XRecordEntry],
@@ -426,6 +434,7 @@ impl VisualStyle {
         }
         if found {
             self.properties = properties;
+            self.restored_from_roundtrip = true;
         }
         found
     }
@@ -500,6 +509,7 @@ pub(crate) fn store_visual_style_roundtrip(document: &mut crate::document::CadDo
                             code: 1,
                             value: XRecordValue::String(v.clone()),
                         },
+                        #[expect(clippy::unreachable, reason = "colors are matched in the outer arm above")]
                         VisualStylePropertyValue::Color(_) => unreachable!(),
                     });
                 }
@@ -869,7 +879,11 @@ pub struct GeoData {
     pub civil_unknown_flag1: bool,
     pub civil_zero_point1: Vector2,
     pub civil_zero_point2: Vector2,
+    /// The civil north angle. Despite the name, drawings store it in
+    /// radians, the same value as [`Self::civil_north_angle_radians`]
+    /// (hakanaktt/acadrust#681); the name is kept for compatibility.
     pub civil_north_angle_degrees: f64,
+    /// The civil north angle in radians.
     pub civil_north_angle_radians: f64,
     /// DWG class-version-1 payload after the projection radius, kept as
     /// read (raw 64-bit words) so a save writes the record back whole.
@@ -937,8 +951,34 @@ impl Default for GeoData {
 ///
 /// Stored under the INSERT's extension dictionary as the `SPATIAL` entry of
 /// the `ACAD_FILTER` sub-dictionary. The boundary points are 2D coordinates in
-/// the clip boundary's local coordinate system; two transforms relate that
-/// system to the block reference and to the world.
+/// the clip boundary's local coordinate system (the clip plane); two
+/// transforms relate that system to the block.
+///
+/// Both matrices start from the coordinates the block reference was in when
+/// it was clipped (the world, for a reference in model space):
+/// [`clip_bound_transform`](Self::clip_bound_transform) takes them into the
+/// clip plane and
+/// [`inverse_block_transform`](Self::inverse_block_transform) into the
+/// block. A boundary point therefore goes into the block by the inverse of
+/// the first and then the second:
+/// `inverse_block_transform * clip_bound_transform⁻¹ * point`. Kept in the
+/// block that way the boundary follows the reference when it is moved,
+/// turned or scaled afterwards. The front and back clip distances are
+/// heights above the clip plane, along its normal.
+///
+/// The record has no field for an inverted clip (XCLIP, Invert): the
+/// boundary then is the polygon that stays, and
+/// [`CadDocument::inverted_clip`](crate::CadDocument::inverted_clip) reads
+/// the boundary it was drawn with from an `ACAD_XREC_ROUNDTRIP` record in
+/// the filter's extension dictionary. That record is read as it was found
+/// in a DXF file of an underlay with an inverted clip; that the clip of a
+/// block reference keeps the same record is assumed, not confirmed by a
+/// drawing.
+///
+/// The filter's persistent reactors and its extension dictionary are kept by
+/// the document
+/// ([`object_reactors`](crate::CadDocument::object_reactors),
+/// [`extension_dictionary_handle`](crate::CadDocument::extension_dictionary_handle)).
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SpatialFilter {
@@ -962,11 +1002,22 @@ pub struct SpatialFilter {
     /// Back clipping plane distance (code 41), `Some` when the back clip
     /// flag (code 73) is set.
     pub back_clip: Option<f64>,
-    /// 4×3 matrix (column-major in DXF) transforming WCS points into the
-    /// block-definition coordinate system — the inverse block transform.
+    /// The first 4×3 matrix of the record (DXF: the first twelve group 40
+    /// values after the clip flags; DWG: the first twelve doubles). The DXF
+    /// reference: "the inverse of the original block reference (insert
+    /// entity) transformation", where that transformation "is the one that is
+    /// applied to all entities in the block when the block reference is
+    /// regenerated". It takes a point of the drawing the reference was
+    /// clipped in into the block's coordinates. The reference calls the
+    /// order column major; AutoCAD writes three rows of three axis
+    /// components and a translation.
     pub inverse_block_transform: Matrix4,
-    /// 4×3 matrix transforming clip boundary points into the block reference
-    /// coordinate system.
+    /// The second 4×3 matrix of the record (the next twelve values). The DXF
+    /// reference: it "transforms points into the coordinate system of the
+    /// clip boundary". It takes a point of the drawing the reference was
+    /// clipped in into the clip plane, the coordinates of
+    /// [`boundary_points`](Self::boundary_points); its inverse takes a
+    /// boundary point back out.
     pub clip_bound_transform: Matrix4,
 }
 
