@@ -1213,14 +1213,21 @@ fn open_chains_in_one_hatch_path_are_closed_each_on_itself() {
 }
 
 #[test]
-fn a_closed_hatch_loop_flagged_not_closed_with_unordered_edges_is_one_loop() {
+fn a_hatch_loop_flagged_not_closed_with_unordered_edges_is_one_loop() {
+    // Closed, then missing its last bit at one corner.
+    for corner in [10.0, 9.9] {
+        unordered_square_is_hatched(corner);
+    }
+}
+
+fn unordered_square_is_hatched(corner: f64) {
     // A square whose sides are stored out of order and in either direction,
     // as some files write their "not closed" paths.
     let mut path = BoundaryPath::with_flags(crate::entities::BoundaryPathFlags::NOT_CLOSED);
     for (a, b) in [
         ((0.0, 10.0), (10.0, 10.0)),
         ((0.0, 0.0), (10.0, 0.0)),
-        ((10.0, 10.0), (10.0, 0.0)),
+        ((10.0, corner), (10.0, 0.0)),
         ((0.0, 10.0), (0.0, 0.0)),
     ] {
         path.add_edge(BoundaryEdge::Line(crate::entities::LineEdge {
@@ -1248,7 +1255,7 @@ fn a_closed_hatch_loop_flagged_not_closed_with_unordered_edges_is_one_loop() {
         .flat_map(|stroke| stroke.points.windows(2))
         .map(|pair| (pair[1] - pair[0]).length())
         .sum();
-    assert!((drawn - 100.0).abs() < 1e-6, "{drawn} drawn, ten lines of 10 are 100");
+    assert!((drawn - 100.0).abs() < 1e-6, "{drawn} drawn, ten lines of 10 are 100 (corner {corner})");
 }
 
 #[test]
