@@ -5357,6 +5357,19 @@ fn close_open_chains(hatch: &crate::entities::Hatch) -> std::borrow::Cow<'_, cra
             }
         }
         let slack = (high.0 - low.0).hypot(high.1 - low.1) * 1e-3;
+        // A loop closed already, its edges merely stored out of order or
+        // reversed, has no free end: it stays one path.
+        let ends_of_edges: Vec<Vector3> = points.iter().flatten().flat_map(|&(start, end)| [start, end]).collect();
+        let free_end = ends_of_edges.iter().enumerate().any(|(i, p)| {
+            !ends_of_edges
+                .iter()
+                .enumerate()
+                .any(|(j, q)| i != j && (p.x - q.x).hypot(p.y - q.y) <= slack)
+        });
+        if !free_end {
+            paths.push(path.clone());
+            continue;
+        }
         let mut chain = BoundaryPath::with_flags(path.flags);
         let mut last: Option<Vector3> = None;
         for (edge, at) in path.edges.iter().zip(&points) {
